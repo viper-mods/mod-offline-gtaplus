@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "offline-gtaplus"
+dll = "viper_offline_gtaplus.dll"
+name = "Offline GTA+ Entitlement"
+description = "Activates GTA+ membership state through GTA VI's native rlScMembership event pipeline (zero code patches) so GTA+ subscribers playing on offline PC runtimes (VODKA, Darner, LARP, VIctory) can unlock 'Collect your Venturas BLVD Elegy' after Chapter 3's Car Service mission along with the Caledonia Boulevard Garage and weapon locker. Includes a toggleable Mod Menu, live entitlement diagnostics, instant Caledonia Blvd Garage warp, and '90 Annis Elegy spawn helper."
+license = "GPL-3.0-or-later"
+abi = 2
