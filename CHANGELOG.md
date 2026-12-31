@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.0-beta.4
+
+- **Fixed early-boot `Unlock(01BAD7D5)=NO` / `Bit18=0` race**: Previously, calling `SetMembershipInfo` at `t=0.1s` (before `g_UnlockMgr` finished loading/syncing the save) mounted `Ent(sub)=MOUNTED(5)` while leaving `Unlock(01BAD7D5)=NO` and `Bit18=0`, and the 1 Hz watcher stopped retrying because `Mem=1` was already set. The watcher now verifies full downstream propagation (`Mem=1 && Valid=1 && St=2 && Unlock(01BAD7D5)=YES && Bit18=1`) and automatically re-broadcasts `SetMembershipInfo` every 2 seconds until `g_UnlockMgr` and `Bit18` both flip active (no manual Re-Apply needed!).
+- **Expanded Live Status diagnostics**: Now reports `FULL ACTIVE` vs `SYNCING`, plus `Bit15..18` (`SpecEd/VCPack/PreOrd/GTA+`) and `Unlock(4746FC61)` alongside `Unlock(01BAD7D5)` so GTA+ readiness can be compared directly against Vice City Pack (`'55 Vapid`) and Special Edition. Clarified Chapter 3 unlock order (`'55 Vapid` unlocks at start of Ch.3; Caledonia Blvd Garage + *"Collect your Venturas BLVD Elegy"* unlock after *"Meet the Heders"* + Raul's *"Car Service"*).
+
 ## v0.1.0-beta.3
 
 - **Fixed `CritSecLock (RVA 0x4B40)` mismatch on VODKA / LARP**: VODKA/LARP's TLS rewriter replaces the 9-byte Xbox `mov rax, gs:[0x58]` (`65 48 8B 04 25 58 00 00 00`) at bytes `18..27` in-place with `call rel32; nop dword ptr [rax]` (`E8 ?? ?? ?? ?? 0F 1F 40 00`). Prologue verification now recognizes this in-place TLS rewrite while still verifying all 39 surrounding opcode bytes and tolerating leading inline detours + `0xCC`/`0x90` padding.

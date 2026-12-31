@@ -146,7 +146,14 @@ pub const MAX_PRESET_SCAN: usize = 16_384;
 
 /// Offset of the active subscription bit in `*RVA_STORE_SUB_MGR_PTR` (`0x1440EC08D`).
 pub const STORE_SUB_ACTIVE_OFF: usize = 0x2F8;
-/// Bit 18 (`0x40000`) in `RVA_ENTITLEMENT_FLAGS_WORD` (`0x142F20291`).
+/// Bit 15..18 in `RVA_ENTITLEMENT_FLAGS_WORD` (`0x142F20220..0x142F20296`):
+/// - Bit 15 (`0x08000`): Special Edition (`0x69E0B8DF` / UnlockMgr `0xB8B5876A`)
+/// - Bit 16 (`0x10000`): Vice City Pack (`0x2451F726` / UnlockMgr `0x8AFA2756`, `'55 Vapid`)
+/// - Bit 17 (`0x20000`): Pre-Order (`0xBBA188D6` / UnlockMgr `0x1449AEF2`)
+/// - Bit 18 (`0x40000`): GTA+ Subscription (`0x03DB484E` / UnlockMgr `0x01BAD7D5`)
+pub const ENTITLEMENT_FLAG_SPEC_ED_BIT: u32 = 1 << 15;
+pub const ENTITLEMENT_FLAG_VC_PACK_BIT: u32 = 1 << 16;
+pub const ENTITLEMENT_FLAG_PREORDER_BIT: u32 = 1 << 17;
 pub const ENTITLEMENT_FLAG_SUBSCRIPTION_BIT: u32 = 1 << 18;
 
 /// Ready/fetched membership state value expected by `0x145903020` / `0x1440EC4E2`.
@@ -182,6 +189,8 @@ pub const HASH_CONTENT_SUBSCRIPTION: u32 = 0x03DB_484E;
 pub const HASH_ENTITLEMENT_GTAPLUS: u32 = 0x24FB_BFB7;
 /// `UnlockMgr` hash paired with `subscription` in `0x1415A7D80`.
 pub const HASH_UNLOCK_SUBSCRIPTION: u32 = 0x01BA_D7D5;
+/// Companion `UnlockMgr` hash checked alongside `0x01BAD7D5` in `0x140101289`.
+pub const HASH_UNLOCK_SUBSCRIPTION_ALT: u32 = 0x4746_FC61;
 
 /// Story flow node hashes for reference/diagnostics.
 #[allow(dead_code)]
@@ -616,19 +625,33 @@ pub enum ApplyDecision {
 }
 
 /// Pure decision helper: determines whether `SetMembershipInfo` needs to be called given the
-/// desired toggle state, `force` flag, and current slot fields.
+/// desired toggle state, `force` flag, current slot fields, and downstream propagation state
+/// (`unlock_sub` from `UNLOCK_IS_UNLOCKED(0x01BAD7D5)` and `flags_bit18` from `0xAB444F8`).
+///
+/// Crucially, when `desired_active == true`, a slot that already has `Mem=1, Valid=1, St=2`
+/// is NOT considered fully applied until `unlock_sub && flags_bit18` are also true — preventing
+/// early-boot calls (before save/UnlockMgr finishes initializing) from getting stuck with
+/// `Unlock(01BAD7D5)=NO` and `Bit18=0`.
 pub const fn decide_apply(
     desired_active: bool,
     force: bool,
     cur_has: u8,
     cur_valid: u8,
     cur_state: u32,
+    unlock_sub: bool,
+    flags_bit18: bool,
 ) -> ApplyDecision {
     if !force {
-        if desired_active && cur_has == 1 && (cur_valid & 1) == 1 && cur_state == MEMBERSHIP_STATE_READY {
+        if desired_active
+            && cur_has == 1
+            && (cur_valid & 1) == 1
+            && cur_state == MEMBERSHIP_STATE_READY
+            && unlock_sub
+            && flags_bit18
+        {
             return ApplyDecision::AlreadySet;
         }
-        if !desired_active && cur_has == 0 && (cur_valid & 1) == 1 {
+        if !desired_active && cur_has == 0 && (cur_valid & 1) == 1 && !unlock_sub && !flags_bit18 {
             return ApplyDecision::AlreadySet;
         }
     }
@@ -895,9 +918,25 @@ pub struct Diagnostics {
     pub mem_state: u32,
     pub entitlement_state_sub: Option<u8>,
     pub unlock_sub: Option<bool>,
+    pub unlock_sub_alt: Option<bool>,
     pub sub_status: Option<u8>,
     pub store_sub_active_bit: Option<bool>,
+    pub flags_bit15_spec_ed: bool,
+    pub flags_bit16_vc_pack: bool,
+    pub flags_bit17_preorder: bool,
     pub flags_bit18: bool,
+}
+
+impl Diagnostics {
+    #[inline]
+    pub const fn is_fully_active(&self) -> bool {
+        self.build_ok
+            && self.has_membership
+            && self.is_valid
+            && self.mem_state == MEMBERSHIP_STATE_READY
+            && matches!(self.unlock_sub, Some(true))
+            && self.flags_bit18
+    }
 }
 
 #[cfg(not(test))]
@@ -951,7 +990,12 @@ pub fn check_build(cache: &mut BuildCheck) -> BuildCheck {
 }
 
 #[cfg(not(test))]
-pub fn apply_membership(cache: &mut BuildCheck, active: bool, force: bool) -> ApplyOutcome {
+pub fn apply_membership(
+    g: &Game<'_>,
+    cache: &mut BuildCheck,
+    active: bool,
+    force: bool,
+) -> ApplyOutcome {
     match check_build(cache) {
         BuildCheck::Verified { .. } => {}
         BuildCheck::Mismatch { failed_site } => return ApplyOutcome::BuildMismatch(failed_site),
@@ -978,8 +1022,25 @@ pub fn apply_membership(cache: &mut BuildCheck, active: bool, force: bool) -> Ap
     let cur_has = unsafe { try_rd::<u8>(slot_addr + SLOT_OFF_INFO) }.unwrap_or(0);
     let cur_valid = unsafe { try_rd::<u8>(slot_addr + SLOT_OFF_IS_VALID) }.unwrap_or(0);
     let cur_state = unsafe { try_rd::<u32>(slot_addr + SLOT_OFF_STATE) }.unwrap_or(0);
+    let flags_word = unsafe { try_rd::<u32>(game_addr(RVA_ENTITLEMENT_FLAGS_WORD)) }.unwrap_or(0);
+    let flags_bit18 = (flags_word & ENTITLEMENT_FLAG_SUBSCRIPTION_BIT) != 0;
+    let unlock_sub = unsafe {
+        let mut a_unl = Args::new();
+        a_unl.u32(HASH_UNLOCK_SUBSCRIPTION);
+        g.call_by_hash(HASH_UNLOCK_IS_UNLOCKED, &a_unl, 1)
+            .map(|r| r.bool())
+            .unwrap_or(false)
+    };
 
-    let info = match decide_apply(active, force, cur_has, cur_valid, cur_state) {
+    let info = match decide_apply(
+        active,
+        force,
+        cur_has,
+        cur_valid,
+        cur_state,
+        unlock_sub,
+        flags_bit18,
+    ) {
         ApplyDecision::AlreadySet => return ApplyOutcome::AlreadySet { gamer, active },
         ApplyDecision::Write(info) => info,
     };
@@ -1123,6 +1184,9 @@ pub fn read_diagnostics(g: &Game<'_>, cache: &mut BuildCheck) -> Diagnostics {
         }
 
         let flags_word = try_rd::<u32>(game_addr(RVA_ENTITLEMENT_FLAGS_WORD)).unwrap_or(0);
+        d.flags_bit15_spec_ed = (flags_word & ENTITLEMENT_FLAG_SPEC_ED_BIT) != 0;
+        d.flags_bit16_vc_pack = (flags_word & ENTITLEMENT_FLAG_VC_PACK_BIT) != 0;
+        d.flags_bit17_preorder = (flags_word & ENTITLEMENT_FLAG_PREORDER_BIT) != 0;
         d.flags_bit18 = (flags_word & ENTITLEMENT_FLAG_SUBSCRIPTION_BIT) != 0;
 
         // Native reads via VIper's verified hash resolver.
@@ -1136,6 +1200,12 @@ pub fn read_diagnostics(g: &Game<'_>, cache: &mut BuildCheck) -> Diagnostics {
         a_unl.u32(HASH_UNLOCK_SUBSCRIPTION);
         d.unlock_sub = g
             .call_by_hash(HASH_UNLOCK_IS_UNLOCKED, &a_unl, 1)
+            .map(|r| r.bool());
+
+        let mut a_unl_alt = Args::new();
+        a_unl_alt.u32(HASH_UNLOCK_SUBSCRIPTION_ALT);
+        d.unlock_sub_alt = g
+            .call_by_hash(HASH_UNLOCK_IS_UNLOCKED, &a_unl_alt, 1)
             .map(|r| r.bool());
 
         d.sub_status = g
@@ -1404,40 +1474,59 @@ mod tests {
     }
 
     #[test]
-    fn state_transitions_avoid_redundant_writes() {
+    fn state_transitions_wait_for_unlock_and_bit18_propagation() {
         // Uninitialized slot -> apply ON writes active info
         assert_eq!(
-            decide_apply(true, false, 0, 0, 0),
+            decide_apply(true, false, 0, 0, 0, false, false),
             ApplyDecision::Write(RlScMembershipInfo::active())
         );
-        // Already active + valid + ready -> no-op on 1 Hz poll
+        // Early-boot race (bobinson beta3 t=0.123s): Mem=1, Valid=1, St=2, but Unlock(01BAD7D5)=NO
+        // and Bit18=0 -> MUST re-broadcast SetMembershipInfo until both flip active!
         assert_eq!(
-            decide_apply(true, false, 1, 1, MEMBERSHIP_STATE_READY),
+            decide_apply(true, false, 1, 1, MEMBERSHIP_STATE_READY, false, false),
+            ApplyDecision::Write(RlScMembershipInfo::active())
+        );
+        assert_eq!(
+            decide_apply(true, false, 1, 1, MEMBERSHIP_STATE_READY, true, false),
+            ApplyDecision::Write(RlScMembershipInfo::active())
+        );
+        assert_eq!(
+            decide_apply(true, false, 1, 1, MEMBERSHIP_STATE_READY, false, true),
+            ApplyDecision::Write(RlScMembershipInfo::active())
+        );
+        // Fully propagated (Mem=1 + Valid=1 + St=2 + Unlock=YES + Bit18=1) -> true no-op on poll
+        assert_eq!(
+            decide_apply(true, false, 1, 1, MEMBERSHIP_STATE_READY, true, true),
             ApplyDecision::AlreadySet
         );
-        // Force re-apply writes even when already set
+        // Force re-apply writes even when fully active
         assert_eq!(
-            decide_apply(true, true, 1, 1, MEMBERSHIP_STATE_READY),
+            decide_apply(true, true, 1, 1, MEMBERSHIP_STATE_READY, true, true),
             ApplyDecision::Write(RlScMembershipInfo::active())
         );
         // Valid bit missing -> re-apply writes
         assert_eq!(
-            decide_apply(true, false, 1, 0, MEMBERSHIP_STATE_READY),
+            decide_apply(true, false, 1, 0, MEMBERSHIP_STATE_READY, true, true),
             ApplyDecision::Write(RlScMembershipInfo::active())
         );
         // State not READY (e.g. reset to 0) -> re-apply writes
         assert_eq!(
-            decide_apply(true, false, 1, 1, 0),
+            decide_apply(true, false, 1, 1, 0, true, true),
             ApplyDecision::Write(RlScMembershipInfo::active())
         );
         // Toggle OFF from active -> writes inactive info
         assert_eq!(
-            decide_apply(false, false, 1, 1, MEMBERSHIP_STATE_READY),
+            decide_apply(false, false, 1, 1, MEMBERSHIP_STATE_READY, true, true),
             ApplyDecision::Write(RlScMembershipInfo::inactive())
         );
-        // Already inactive + valid -> no-op
+        // Toggle OFF while downstream Unlock/Bit18 still clearing -> keeps writing OFF
         assert_eq!(
-            decide_apply(false, false, 0, 1, MEMBERSHIP_STATE_READY),
+            decide_apply(false, false, 0, 1, MEMBERSHIP_STATE_READY, true, false),
+            ApplyDecision::Write(RlScMembershipInfo::inactive())
+        );
+        // Fully OFF -> no-op
+        assert_eq!(
+            decide_apply(false, false, 0, 1, MEMBERSHIP_STATE_READY, false, false),
             ApplyDecision::AlreadySet
         );
     }

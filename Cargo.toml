@@ -1,7 +1,7 @@
 [package]
 name = "viper-offline-gtaplus"
 description = "Activates GTA+ offline membership entitlement through the game's native rlScMembership event pipeline so GTA+ subscribers can unlock 'Collect your Venturas BLVD Elegy' and the Caledonia Boulevard Garage in offline PC runtimes."
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

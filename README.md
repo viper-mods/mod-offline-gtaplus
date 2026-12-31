@@ -8,7 +8,8 @@ In GTA VI `1.0.2.1`, `CEntitlementManager`'s XStore provider only checks `specia
 
 ## Features
 
-- **Default ON** when installed (persisted via `mods/viper-offline-gtaplus/store.txt`).
+- **Default ON & automatic save-load sync** (persisted via `mods/viper-offline-gtaplus/store.txt`): automatically re-broadcasts `SetMembershipInfo` until `Ent(sub)=MOUNTED(5)`, `Unlock(01BAD7D5)=YES`, and `Bit18=1` are all active after save load.
+- **Note on Chapter 3 unlock timing**: The `'55 Vapid Stanier` (Vice City Pack) unlocks at the start of Chapter 3, whereas **"Collect your Venturas BLVD Elegy"** & the **Caledonia Boulevard Garage** unlock after completing Brian's **Meet the Heders** and Raul's **Car Service** mission. You can still spawn the exact Venturas BLVD Elegy (`0xCBDEC502`) at any time from the Mod Menu.
 - **Zero code patches & runtime-aware prologue verification** (accepts VODKA/LARP `gs:[0x58]` -> `CALL rel32 + NOP` TLS rewrites as well as `E9` / `FF 25` / `48 B8` / `49 BB` inline detours + `0xCC`/`0x90` padding on `sysCritSec::Lock`).
 - **Standardized Mod Menu** (auto-assigned a free `F5`–`F12` key in VIper's **Key Bindings** tab):
   - `GTA+ Offline Entitlement` ON/OFF toggle

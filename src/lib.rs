@@ -45,8 +45,10 @@ const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Persisted toggle key in `mods/viper-offline-gtaplus/store.txt` (defaults to ON).
 const KEY_ENABLED: &str = "offline_gtaplus.enabled";
 
-/// Lightweight 1 Hz watcher interval (no-op once already applied).
-const WATCH_MS: u64 = 1000;
+/// Lightweight watcher interval (2 s while syncing; pure no-op once Unlock+Bit18 are active).
+const WATCH_MS: u64 = 2000;
+/// Menu live-status refresh interval while the menu is open.
+const MENU_REFRESH_MS: u64 = 1000;
 
 /// Verified Caledonia Boulevard Garage location in Crosstown (`pois.rs`).
 const CALEDONIA_GARAGE_POS: Vec3 = Vec3::new(-670.70, 1385.50, 3.70);
@@ -68,6 +70,8 @@ struct State {
     build_check: BuildCheck,
     watcher: Option<TaskId>,
     last_logged_not_ready: bool,
+    last_logged_syncing: bool,
+    last_logged_full_active: bool,
     last_tick_refresh_ms: u64,
     elegy_presets: Vec<VehiclePresetEntry>,
     elegy_presets_logged: bool,
@@ -82,6 +86,8 @@ impl Default for State {
             build_check: BuildCheck::Unchecked,
             watcher: None,
             last_logged_not_ready: false,
+            last_logged_syncing: false,
+            last_logged_full_active: false,
             last_tick_refresh_ms: 0,
             elegy_presets: Vec::new(),
             elegy_presets_logged: false,
@@ -129,12 +135,18 @@ fn format_status_detail(d: &Diagnostics) -> String {
     if !d.build_ok {
         return String::from("BUILD MISMATCH");
     }
-    let mem = if d.has_membership && d.is_valid { "ACTIVE" } else { "OFF" };
+    let state = if d.is_fully_active() {
+        "FULL ACTIVE"
+    } else if d.has_membership && d.is_valid {
+        "SYNCING"
+    } else {
+        "OFF"
+    };
     let ent = d
         .entitlement_state_sub
         .map(entitlement_state_label)
         .unwrap_or("N/A");
-    format!("{mem} | {ent}")
+    format!("{state} | {ent}")
 }
 
 fn format_status_description(d: &Diagnostics) -> String {
@@ -151,6 +163,11 @@ fn format_status_description(d: &Diagnostics) -> String {
         Some(false) => "NO",
         None => "N/A",
     };
+    let unl_alt = match d.unlock_sub_alt {
+        Some(true) => "YES",
+        Some(false) => "NO",
+        None => "N/A",
+    };
     let sub = d.sub_status.map(sub_status_label).unwrap_or("N/A");
     let store_bit = match d.store_sub_active_bit {
         Some(true) => "1",
@@ -158,10 +175,13 @@ fn format_status_description(d: &Diagnostics) -> String {
         None => "null",
     };
     format!(
-        "Gamer={gamer} Mem={} Valid={} St={} | Ent(sub)={ent} | Unlock(01BAD7D5)={unl} | SubSt={sub} (store={store_bit}) | Bit18={} | Detours={}",
+        "Gamer={gamer} Mem={} Valid={} St={} | Ent(sub)={ent} | Unlock(01BAD7D5)={unl} Alt(4746FC61)={unl_alt} | Bits(Spec/VC/Pre/GTA+)={}/{}/{}/{} | SubSt={sub} (store={store_bit}) | Detours={} | Garage unlocks after Ch.3 Car Service",
         if d.has_membership { 1 } else { 0 },
         if d.is_valid { 1 } else { 0 },
         d.mem_state,
+        if d.flags_bit15_spec_ed { 1 } else { 0 },
+        if d.flags_bit16_vc_pack { 1 } else { 0 },
+        if d.flags_bit17_preorder { 1 } else { 0 },
         if d.flags_bit18 { 1 } else { 0 },
         d.hooked_prologues,
     )
@@ -198,24 +218,44 @@ fn apply_and_log(g: &Game<'_>, state: &Rc<RefCell<State>>, desired: bool, force:
 
     let outcome = {
         let mut st = state.borrow_mut();
-        apply_membership(&mut st.build_check, desired, force)
+        apply_membership(g, &mut st.build_check, desired, force)
     };
 
     match outcome {
         ApplyOutcome::Applied { gamer, active } => {
-            state.borrow_mut().last_logged_not_ready = false;
             ensure_elegy_presets(state);
             let diag = {
                 let mut st = state.borrow_mut();
+                st.last_logged_not_ready = false;
                 read_diagnostics(g, &mut st.build_check)
             };
-            viper::log!(
-                "offline_gtaplus: applied active={active} gamer={gamer} | {}",
-                format_status_description(&diag)
-            );
+            let full = diag.is_fully_active();
+            let should_log = {
+                let mut st = state.borrow_mut();
+                if !active {
+                    st.last_logged_syncing = false;
+                    st.last_logged_full_active = false;
+                    true
+                } else if full {
+                    let first = !st.last_logged_full_active;
+                    st.last_logged_full_active = true;
+                    st.last_logged_syncing = false;
+                    first || force || notify
+                } else {
+                    let first = !st.last_logged_syncing;
+                    st.last_logged_syncing = true;
+                    first || force || notify
+                }
+            };
+            if should_log {
+                viper::log!(
+                    "offline_gtaplus: applied active={active} full={full} gamer={gamer} | {}",
+                    format_status_description(&diag)
+                );
+            }
             if notify {
                 let msg = if active {
-                    format!("Offline GTA+ Entitlement: ACTIVE ({})", format_status_detail(&diag))
+                    format!("Offline GTA+ Entitlement: {}", format_status_detail(&diag))
                 } else {
                     String::from("Offline GTA+ Entitlement: OFF")
                 };
@@ -223,22 +263,35 @@ fn apply_and_log(g: &Game<'_>, state: &Rc<RefCell<State>>, desired: bool, force:
             }
         }
         ApplyOutcome::AlreadySet { gamer, active } => {
-            state.borrow_mut().last_logged_not_ready = false;
             ensure_elegy_presets(state);
-            if notify {
+            let need_log = {
+                let mut st = state.borrow_mut();
+                st.last_logged_not_ready = false;
+                if active && !st.last_logged_full_active {
+                    st.last_logged_full_active = true;
+                    st.last_logged_syncing = false;
+                    true
+                } else {
+                    notify
+                }
+            };
+            if need_log {
                 let diag = {
                     let mut st = state.borrow_mut();
                     read_diagnostics(g, &mut st.build_check)
                 };
                 viper::log!(
-                    "offline_gtaplus: already active={active} gamer={gamer} | {}",
+                    "offline_gtaplus: active={active} full={} gamer={gamer} | {}",
+                    diag.is_fully_active(),
                     format_status_description(&diag)
                 );
-                let _ = g.notify(&format!(
-                    "Offline GTA+ already {} ({})",
-                    if active { "ACTIVE" } else { "OFF" },
-                    format_status_detail(&diag)
-                ));
+                if notify {
+                    let _ = g.notify(&format!(
+                        "Offline GTA+ already {} ({})",
+                        if active { "ACTIVE" } else { "OFF" },
+                        format_status_detail(&diag)
+                    ));
+                }
             }
         }
         ApplyOutcome::NotReady(reason) => {
@@ -535,7 +588,7 @@ impl MenuHandler for EntitlementMenu {
         let now = g.now_ms();
         let should_refresh = {
             let mut st = self.state.borrow_mut();
-            if now.saturating_sub(st.last_tick_refresh_ms) >= WATCH_MS {
+            if now.saturating_sub(st.last_tick_refresh_ms) >= MENU_REFRESH_MS {
                 st.last_tick_refresh_ms = now;
                 true
             } else {
@@ -632,19 +685,25 @@ mod tests {
         d.has_membership = true;
         d.is_valid = true;
         d.mem_state = 2;
-        d.entitlement_state_sub = Some(4);
+        d.entitlement_state_sub = Some(5);
+        d.unlock_sub = Some(false);
+        d.flags_bit18 = false;
+        assert_eq!(format_status_detail(&d), "SYNCING | MOUNTED(5)");
+
         d.unlock_sub = Some(true);
+        d.unlock_sub_alt = Some(false);
         d.sub_status = Some(0);
+        d.flags_bit16_vc_pack = true;
         d.flags_bit18 = true;
         d.hooked_prologues = 1;
 
-        assert_eq!(format_status_detail(&d), "ACTIVE | ENTITLED(4)");
+        assert_eq!(format_status_detail(&d), "FULL ACTIVE | MOUNTED(5)");
         let desc = format_status_description(&d);
         assert!(desc.contains("Gamer=0"));
-        assert!(desc.contains("Ent(sub)=ENTITLED(4)"));
+        assert!(desc.contains("Ent(sub)=MOUNTED(5)"));
         assert!(desc.contains("Unlock(01BAD7D5)=YES"));
+        assert!(desc.contains("Bits(Spec/VC/Pre/GTA+)=0/1/0/1"));
         assert!(desc.contains("SubSt=NONE(0)"));
-        assert!(desc.contains("Bit18=1"));
         assert!(desc.contains("Detours=1"));
     }
 
