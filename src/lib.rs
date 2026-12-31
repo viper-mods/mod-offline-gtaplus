@@ -17,19 +17,25 @@ use alloc::rc::Rc;
 use alloc::string::String;
 #[cfg(not(test))]
 use alloc::vec;
+use alloc::vec::Vec;
 #[cfg(not(test))]
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
+#[cfg(not(test))]
+use viper::commands::Args;
 #[cfg(not(test))]
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 #[cfg(not(test))]
-use viper::{Flow, Game, Key, Mod, Model, Result, TaskId, Vec3};
+use viper::{Error, Flow, Game, Key, Mod, Model, Result, ScriptHandle, TaskId, Vec3};
 #[cfg(test)]
 use viper::{TaskId, Vec3};
 
 use crate::entitlement::{
-    entitlement_state_label, sub_status_label, BuildCheck, Diagnostics,
+    entitlement_state_label, format_preset_short, sub_status_label, BuildCheck, Diagnostics,
+    VehiclePresetEntry,
 };
+#[cfg(not(test))]
+use crate::entitlement::{HASH_APPLY_VEHICLE_PRESET_BY_HASH, MODEL_ELEGY_HASH};
 
 #[cfg(not(test))]
 viper::register!(register);
@@ -45,12 +51,8 @@ const WATCH_MS: u64 = 1000;
 /// Verified Caledonia Boulevard Garage location in Crosstown (`pois.rs`).
 const CALEDONIA_GARAGE_POS: Vec3 = Vec3::new(-670.70, 1385.50, 3.70);
 
-/// Distance in front of the player to place a spawned `'90 Annis Elegy`.
+/// Distance in front of the player to place a spawned Elegy.
 const SPAWN_FORWARD_M: f32 = 5.5;
-
-/// Verified GTA VI 1.0.2.1 archetype hash for `'90 Annis Elegy` (`elegy`).
-#[cfg(not(test))]
-const MODEL_ELEGY_HASH: u64 = 0xD3A1_9CEC_E719_C563;
 
 const PAGE_MAIN: u32 = 0;
 
@@ -59,6 +61,7 @@ const ROW_STATUS: usize = 1;
 const ROW_REAPPLY: usize = 2;
 const ROW_WARP_GARAGE: usize = 3;
 const ROW_SPAWN_ELEGY: usize = 4;
+const ROW_ELEGY_PRESET: usize = 5;
 
 struct State {
     enabled: bool,
@@ -66,6 +69,10 @@ struct State {
     watcher: Option<TaskId>,
     last_logged_not_ready: bool,
     last_tick_refresh_ms: u64,
+    elegy_presets: Vec<VehiclePresetEntry>,
+    elegy_presets_logged: bool,
+    /// `0..elegy_presets.len()` selects that preset; `elegy_presets.len()` means plain Stock.
+    selected_preset_idx: usize,
 }
 
 impl Default for State {
@@ -76,6 +83,36 @@ impl Default for State {
             watcher: None,
             last_logged_not_ready: false,
             last_tick_refresh_ms: 0,
+            elegy_presets: Vec::new(),
+            elegy_presets_logged: false,
+            selected_preset_idx: 0,
+        }
+    }
+}
+
+impl State {
+    fn selected_preset(&self) -> Option<VehiclePresetEntry> {
+        self.elegy_presets.get(self.selected_preset_idx).copied()
+    }
+
+    fn cycle_preset(&mut self) {
+        let total = self.elegy_presets.len() + 1; // +1 for explicit "Stock (None)" option
+        self.selected_preset_idx = (self.selected_preset_idx + 1) % total;
+    }
+
+    fn preset_row_detail(&self) -> String {
+        if self.elegy_presets.is_empty() {
+            return String::from("auto (waiting)");
+        }
+        if let Some(p) = self.selected_preset() {
+            format!(
+                "{}/{}: {}",
+                self.selected_preset_idx + 1,
+                self.elegy_presets.len(),
+                format_preset_short(&p)
+            )
+        } else {
+            String::from("Stock (no preset)")
         }
     }
 }
@@ -123,6 +160,37 @@ fn format_status_description(d: &Diagnostics) -> String {
 }
 
 #[cfg(not(test))]
+fn ensure_elegy_presets(state: &Rc<RefCell<State>>) {
+    let need_scan = state.borrow().elegy_presets.is_empty();
+    if !need_scan {
+        return;
+    }
+    let found = entitlement::discover_elegy_presets();
+    if found.is_empty() {
+        return;
+    }
+    let mut st = state.borrow_mut();
+    if !st.elegy_presets_logged {
+        st.elegy_presets_logged = true;
+        viper::log!(
+            "offline_gtaplus: discovered {} preset(s) for '90 Annis Elegy (0x{MODEL_ELEGY_HASH:016X}):",
+            found.len()
+        );
+        for (i, p) in found.iter().enumerate() {
+            viper::log!(
+                "offline_gtaplus:   [{i}] preset=0x{:08X} item=0x{:08X} mods={} custom={}",
+                p.preset_hash,
+                p.item_hash,
+                p.mod_count,
+                p.is_non_default
+            );
+        }
+    }
+    st.elegy_presets = found;
+    st.selected_preset_idx = 0;
+}
+
+#[cfg(not(test))]
 fn apply_and_log(g: &Game<'_>, state: &Rc<RefCell<State>>, desired: bool, force: bool, notify: bool) {
     use crate::entitlement::{apply_membership, read_diagnostics, ApplyOutcome};
 
@@ -134,6 +202,7 @@ fn apply_and_log(g: &Game<'_>, state: &Rc<RefCell<State>>, desired: bool, force:
     match outcome {
         ApplyOutcome::Applied { gamer, active } => {
             state.borrow_mut().last_logged_not_ready = false;
+            ensure_elegy_presets(state);
             let diag = {
                 let mut st = state.borrow_mut();
                 read_diagnostics(g, &mut st.build_check)
@@ -153,6 +222,7 @@ fn apply_and_log(g: &Game<'_>, state: &Rc<RefCell<State>>, desired: bool, force:
         }
         ApplyOutcome::AlreadySet { gamer, active } => {
             state.borrow_mut().last_logged_not_ready = false;
+            ensure_elegy_presets(state);
             if notify {
                 let diag = {
                     let mut st = state.borrow_mut();
@@ -182,7 +252,7 @@ fn apply_and_log(g: &Game<'_>, state: &Rc<RefCell<State>>, desired: bool, force:
         ApplyOutcome::BuildMismatch(site) => {
             if notify {
                 let _ = g.notify(&format!(
-                    "Offline GTA+ disabled: build mismatch at {site} (expects 1.0.2.1)"
+                    "Offline GTA+ disabled: build mismatch at {site} (see viper.log)"
                 ));
             }
         }
@@ -198,24 +268,78 @@ fn warp_to_caledonia_garage(g: &Game<'_>) -> Result<()> {
 }
 
 #[cfg(not(test))]
-fn spawn_elegy_near_player(g: &Game<'_>) -> Result<()> {
-    let me = g.player()?;
-    let pos = me.position()?;
-    let heading = me.heading()?;
-    let fwd = viper_rt::math::forward(heading);
-    let at = Vec3::new(
-        pos.x + fwd.x * SPAWN_FORWARD_M,
-        pos.y + fwd.y * SPAWN_FORWARD_M,
-        pos.z + 0.5,
-    );
+fn apply_vehicle_preset(g: &Game<'_>, veh: ScriptHandle, preset_hash: u32) {
+    // SAFETY: Verified GTA VI 1.0.2.1 native `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH`.
+    unsafe {
+        let mut a = Args::new();
+        a.handle(veh).u32(preset_hash);
+        let _ = g.call_by_hash(HASH_APPLY_VEHICLE_PRESET_BY_HASH, &a, 0);
+    }
+}
+
+#[cfg(not(test))]
+fn spawn_venturas_elegy(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<()> {
+    ensure_elegy_presets(state);
+    let chosen = state.borrow().selected_preset();
     let model = g
         .find_vehicle_models("elegy")
         .into_iter()
         .next()
         .map(|v| v.model)
         .unwrap_or_else(|| Model::from_hash(MODEL_ELEGY_HASH));
-    let _veh = g.spawn_vehicle(model, at, heading)?;
-    let _ = g.notify("Spawned '90 Annis Elegy");
+
+    let _ = g.request_model(model);
+    let spawned: Rc<Cell<Option<ScriptHandle>>> = Rc::new(Cell::new(None));
+    let spawned_in = Rc::clone(&spawned);
+
+    g.sequence("offline_gtaplus/spawn_elegy")
+        .require(5_000, move |g| g.is_model_loaded(model).unwrap_or(false))
+        .then(move |g| {
+            let me = g.player()?;
+            let pos = me.position()?;
+            let heading = me.heading()?;
+            let fwd = viper_rt::math::forward(heading);
+            let at = Vec3::new(
+                pos.x + fwd.x * SPAWN_FORWARD_M,
+                pos.y + fwd.y * SPAWN_FORWARD_M,
+                pos.z + 0.5,
+            );
+            let veh = g.spawn_vehicle(model, at, heading)?;
+            let _ = veh.set_engine_on(true, true, false);
+            if let Ok(vh) = veh.entity().handle() {
+                spawned_in.set(Some(vh));
+                if let Some(p) = chosen {
+                    apply_vehicle_preset(g, vh, p.preset_hash);
+                }
+            }
+            Ok(())
+        })
+        .wait(400)
+        .then(move |g| {
+            let vh = spawned.get().ok_or(Error::NotFound)?;
+            if let Some(p) = chosen {
+                apply_vehicle_preset(g, vh, p.preset_hash);
+                viper::log!(
+                    "offline_gtaplus: spawned Venturas BLVD Elegy with preset=0x{:08X} (mods={}, custom={})",
+                    p.preset_hash,
+                    p.mod_count,
+                    p.is_non_default
+                );
+                let _ = g.notify(&format!(
+                    "Spawned Venturas BLVD Elegy (preset 0x{:08X})",
+                    p.preset_hash
+                ));
+            } else {
+                viper::log!("offline_gtaplus: spawned stock '90 Annis Elegy (no preset applied)");
+                let _ = g.notify("Spawned '90 Annis Elegy (Stock)");
+            }
+            if let Some(veh) = g.vehicle_from_handle(vh) {
+                let _ = veh.set_engine_on(true, true, false);
+            }
+            Ok(())
+        })
+        .start();
+
     Ok(())
 }
 
@@ -227,11 +351,17 @@ struct EntitlementMenu {
 #[cfg(not(test))]
 impl EntitlementMenu {
     fn build_rows(&self, g: &Game<'_>) -> alloc::vec::Vec<Row> {
-        let (enabled, diag) = {
+        ensure_elegy_presets(&self.state);
+        let (enabled, diag, preset_detail, spawn_detail) = {
             let mut st = self.state.borrow_mut();
             let enabled = st.enabled;
             let diag = entitlement::read_diagnostics(g, &mut st.build_check);
-            (enabled, diag)
+            let preset_detail = st.preset_row_detail();
+            let spawn_detail = st
+                .selected_preset()
+                .map(|p| format!("0x{:08X}", p.preset_hash))
+                .unwrap_or_else(|| String::from("stock"));
+            (enabled, diag, preset_detail, spawn_detail)
         };
         vec![
             Row::toggle("GTA+ Offline Entitlement", enabled).description(
@@ -248,11 +378,18 @@ impl EntitlementMenu {
             Row::action("Warp to Caledonia Blvd Garage")
                 .detail("-671, 1386")
                 .description(
-                    "Teleports to Caledonia Boulevard Garage in Crosstown (-670.7, 1385.5, 3.7) to test the Venturas BLVD Elegy & weapon locker.",
+                    "Teleports to Caledonia Boulevard Garage in Crosstown (-670.7, 1385.5, 3.7) to collect the Venturas BLVD Elegy & use the weapon locker.",
                 ),
-            Row::action("Spawn '90 Annis Elegy")
-                .detail("elegy")
-                .description("Spawns a '90 Annis Elegy in front of you (no cheats stat)."),
+            Row::action("Spawn Venturas BLVD Elegy")
+                .detail(spawn_detail)
+                .description(
+                    "Streams '90 Annis Elegy and applies the selected Standout vehicle preset via VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH (one click, no cheats stat).",
+                ),
+            Row::action("Elegy Preset")
+                .detail(preset_detail)
+                .description(
+                    "Auto-discovered from GTA VI's live CVehiclePresetManager (non-default high-mod Standout preset selected first). Select to cycle presets.",
+                ),
         ]
     }
 }
@@ -309,7 +446,16 @@ impl MenuHandler for EntitlementMenu {
                     menu.close();
                 }
                 ROW_SPAWN_ELEGY => {
-                    spawn_elegy_near_player(g)?;
+                    spawn_venturas_elegy(g, &self.state)?;
+                }
+                ROW_ELEGY_PRESET => {
+                    ensure_elegy_presets(&self.state);
+                    self.state.borrow_mut().cycle_preset();
+                    let label = self.state.borrow().preset_row_detail();
+                    let _ = g.notify(&format!("Elegy Preset: {label}"));
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.build_rows(g));
+                    }
                 }
                 _ => {}
             },
@@ -360,7 +506,12 @@ fn register(m: &mut Mod) {
     m.action("warp_caledonia_garage", Key::None, |g| {
         warp_to_caledonia_garage(g)
     });
-    m.action("spawn_elegy", Key::None, |g| spawn_elegy_near_player(g));
+    {
+        let st = Rc::clone(&state);
+        m.action("spawn_elegy", Key::None, move |g| {
+            spawn_venturas_elegy(g, &st)
+        });
+    }
 
     // Apply on start (default ON when installed, persisted via g.store()) + lightweight 1 Hz guard.
     {
@@ -368,9 +519,7 @@ fn register(m: &mut Mod) {
         m.on_start(move |g| {
             let enabled = g.store().get_bool(KEY_ENABLED).unwrap_or(true);
             st.borrow_mut().enabled = enabled;
-            viper::log!(
-                "offline_gtaplus v{MOD_VERSION}: started (enabled={enabled})"
-            );
+            viper::log!("offline_gtaplus v{MOD_VERSION}: started (enabled={enabled})");
             if enabled {
                 apply_and_log(g, &st, true, false, false);
             }
@@ -403,6 +552,7 @@ fn register(m: &mut Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn status_formatting_is_clear() {
@@ -428,5 +578,34 @@ mod tests {
         assert!(desc.contains("SubSt=NONE(0)"));
         assert!(desc.contains("Bit18=1"));
         assert!(desc.contains("Detours=1"));
+    }
+
+    #[test]
+    fn preset_selector_cycles_presets_and_stock() {
+        let mut st = State::default();
+        assert_eq!(st.preset_row_detail(), "auto (waiting)");
+        st.elegy_presets = vec![
+            VehiclePresetEntry {
+                preset_hash: 0xABCD_1234,
+                item_hash: 0xF856_EFDB,
+                mod_count: 24,
+                is_non_default: true,
+            },
+            VehiclePresetEntry {
+                preset_hash: 0x1111_2222,
+                item_hash: 0xF856_EFDB,
+                mod_count: 4,
+                is_non_default: false,
+            },
+        ];
+        assert_eq!(st.selected_preset().unwrap().preset_hash, 0xABCD_1234);
+        assert_eq!(st.preset_row_detail(), "1/2: 0xABCD1234 (24m, Custom)");
+        st.cycle_preset();
+        assert_eq!(st.selected_preset().unwrap().preset_hash, 0x1111_2222);
+        st.cycle_preset();
+        assert_eq!(st.selected_preset(), None);
+        assert_eq!(st.preset_row_detail(), "Stock (no preset)");
+        st.cycle_preset();
+        assert_eq!(st.selected_preset().unwrap().preset_hash, 0xABCD_1234);
     }
 }

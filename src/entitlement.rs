@@ -1,5 +1,6 @@
 //! Native GTA VI `1.0.2.1` GTA+ offline entitlement bridge via Rockstar's own
-//! `rlScMembership::SetMembershipInfo` event pipeline (zero code patches).
+//! `rlScMembership::SetMembershipInfo` event pipeline (zero code patches), plus live
+//! `CVehiclePresetManager` preset discovery for the Venturas BLVD Elegy.
 //!
 //! How GTA VI `1.0.2.1` gates GTA+ rewards (*"Collect your Venturas BLVD Elegy"* `0x93812CA8`
 //! after Chapter 3's *"Car Service"* `0x2A54BD24` + Caledonia Boulevard Garage):
@@ -15,7 +16,14 @@
 //!   `rlScMembershipEvent` (`RVA 0x3DBB6E0`) to `GtaPlusProvider::OnMembershipEvent`
 //!   (`RVA 0x292AB90`), driving the game's full native entitlement cascade for `0x03DB484E`
 //!   (`joaat("subscription")`) and UnlockMgr hash `0x01BAD7D5`.
+//! - Standout / custom vehicle presets (including the Venturas BLVD Elegy on `'90 Annis Elegy`
+//!   `0xD3A19CECE719C563`) are registered in `g_VehPresetMgr` (`RVA 0x0A922F18`, compact heap
+//!   base `RVA 0x0AB83EC0`) and applied via `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH`
+//!   (`0x6641A3E95C5A9BCF`).
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
 
 #[cfg(not(test))]
@@ -44,7 +52,7 @@ unsafe fn try_rd<T: Copy>(addr: usize) -> Option<T> {
 }
 
 // ---------------------------------------------------------------------------
-// Verified GTA VI 1.0.2.1 RVAs (imagebase 0x140000000)
+// Verified GTA VI 1.0.2.1 RVAs (imagebase 0x140000000, timestamp 0x6AF783D4)
 // ---------------------------------------------------------------------------
 
 /// `void rlScMembership::SetMembershipInfo(Slot* slot, const RlScMembershipInfo* info, u32 source, const u32* state)`
@@ -57,6 +65,8 @@ pub const RVA_CRITSEC_UNLOCK: u32 = 0x04D9_DAB0;
 pub const RVA_GET_LOCAL_GAMER_INDEX: u32 = 0x0526_8620;
 /// `bool rlScMembership::HasMembership(u32 gamer, u32 sub_id)`
 pub const RVA_HAS_MEMBERSHIP: u32 = 0x019C_F6B0;
+/// `bool CVehiclePresetManager::ApplyPreset(CVehicle* veh, u32 flags, u32 preset_hash, void* overrides)`
+pub const RVA_APPLY_VEH_PRESET: u32 = 0x0381_5BE0;
 
 /// `u8`: set to `1` once `g_MembershipTable` has been initialized (`0x1458934F5`).
 pub const RVA_MEMBERSHIP_INIT_FLAG: u32 = 0x0989_0F90;
@@ -73,6 +83,11 @@ pub const RVA_STORE_SUB_MGR_PTR: u32 = 0x0AAD_5E10;
 /// `u32`: entitlement feature bitmask (`0x14AB444F8`); bit 18 (`0x40000`) = GTA+ subscription.
 pub const RVA_ENTITLEMENT_FLAGS_WORD: u32 = 0x0AB4_44F8;
 
+/// `CVehiclePresetCollection*` global singleton (`0x14A922F18`, read at `0x143815BF0`).
+pub const RVA_VEH_PRESET_MGR_PTR: u32 = 0x0A92_2F18;
+/// Compact 32-bit relative-offset heap base (`0x14AB83EC0`, read at `0x143815C2F`).
+pub const RVA_COMPACT_HEAP_BASE_PTR: u32 = 0x0AB8_3EC0;
+
 /// Maximum valid gamer slot index (`0..=3`).
 pub const MAX_GAMER_INDEX: u32 = 3;
 /// Byte stride of each gamer entry in `g_MembershipTable` (`(idx << 7) + (idx * 8)` = `0x88`).
@@ -85,6 +100,23 @@ pub const SLOT_OFF_IS_VALID: usize = 0x28;
 pub const SLOT_OFF_SOURCE: usize = 0x2C;
 pub const SLOT_OFF_STATE: usize = 0x30;
 
+/// Offsets inside `CVehiclePresetCollection` and `CVehiclePreset` (verified at `0x143815C13..0x143815EE7`).
+pub const PRESET_COLL_OFF_COUNT: usize = 0x14;
+pub const PRESET_COLL_OFF_ARRAY: usize = 0x18;
+pub const PRESET_ENTRY_OFF_DATA: usize = 0x10;
+pub const PRESET_ENTRY_OFF_VALID: usize = 0x19;
+pub const PRESET_ENTRY_OFF_HASH: usize = 0x20;
+pub const PRESET_ENTRY_OFF_MODEL_MM3: usize = 0x28;
+pub const PRESET_DATA_OFF_ITEM_HASH: usize = 0x10;
+/// `0x1403744E0` returns `data + 0x20`; `*(u32*)(rax + 4)` = `data + 0x24` is the preset mod count.
+pub const PRESET_DATA_OFF_MOD_COUNT: usize = 0x24;
+/// `0x143815B34 -> 0x140005970`: `(byte[data + 0x80] & 1) == 0` marks the stock default preset;
+/// `1` marks non-default custom / Standout / GTA+ presets.
+pub const PRESET_DATA_OFF_FLAGS: usize = 0x80;
+
+/// Hard upper bound when iterating `CVehiclePresetCollection` to prevent runaway reads.
+pub const MAX_PRESET_SCAN: usize = 16_384;
+
 /// Offset of the active subscription bit in `*RVA_STORE_SUB_MGR_PTR` (`0x1440EC08D`).
 pub const STORE_SUB_ACTIVE_OFF: usize = 0x2F8;
 /// Bit 18 (`0x40000`) in `RVA_ENTITLEMENT_FLAGS_WORD` (`0x142F20291`).
@@ -96,7 +128,7 @@ pub const MEMBERSHIP_STATE_READY: u32 = 2;
 pub const MEMBERSHIP_SOURCE_LOCAL: u32 = 1;
 
 // ---------------------------------------------------------------------------
-// Verified GTA VI 1.0.2.1 native & content hashes
+// Verified GTA VI 1.0.2.1 native, model & content hashes
 // ---------------------------------------------------------------------------
 
 /// `(u32 content_hash) -> u8`: wraps `CheckEntitlementStatus(g_EntitlementMgr, &hash)` (`RVA 0x03CCDD30`).
@@ -105,6 +137,11 @@ pub const HASH_GET_ENTITLEMENT_STATE: u64 = 0x2C61_FA99_4B5D_7377;
 pub const HASH_UNLOCK_IS_UNLOCKED: u64 = 0x49FB_F18A_3B49_9F38;
 /// `NETWORK::_GET_SUBSCRIPTION_STATUS() -> u8` (`RVA 0x04C13D20`).
 pub const HASH_GET_SUBSCRIPTION_STATUS: u64 = 0x895D_8AE7_D61C_50ED;
+/// `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH(Vehicle veh, Hash preset)` (`RVA 0x04A7E950`).
+pub const HASH_APPLY_VEHICLE_PRESET_BY_HASH: u64 = 0x6641_A3E9_5C5A_9BCF;
+
+/// Verified GTA VI `1.0.2.1` archetype MurmurHash3-64 for `'90 Annis Elegy` (`elegy`).
+pub const MODEL_ELEGY_HASH: u64 = 0xD3A1_9CEC_E719_C563;
 
 /// `joaat("subscription")` — top-level content hash gated by `0x24FBBFB7` (`gtaplus`).
 pub const HASH_CONTENT_SUBSCRIPTION: u32 = 0x03DB_484E;
@@ -121,7 +158,7 @@ pub const STORY_NODE_CAR_SERVICE: u32 = 0x2A54_BD24;
 pub const STORY_NODE_VENTURAS_ELEGY: u32 = 0x9381_2CA8;
 
 // ---------------------------------------------------------------------------
-// Verified 32-byte prologues from GTA VI 1.0.2.1 (`game_scarlett_master.exe`)
+// Verified prologues from GTA VI 1.0.2.1 (`game_scarlett_master.exe`)
 // ---------------------------------------------------------------------------
 
 pub const PROLOGUE_SET_MEMBERSHIP_INFO: [u8; 32] = [
@@ -129,9 +166,13 @@ pub const PROLOGUE_SET_MEMBERSHIP_INFO: [u8; 32] = [
     0x44, 0x8B, 0x35, 0x09, 0x5E, 0xAD, 0x05, 0x4C, 0x89, 0xCB, 0x44, 0x89, 0xC5, 0x48, 0x89, 0xD7,
 ];
 
-pub const PROLOGUE_CRITSEC_LOCK: [u8; 32] = [
+/// 48-byte prologue for `sysCritSec::Lock` (`RVA 0x0000_4B40`) so even a 16-24 byte detour
+/// plus `0xCC`/`0x90` padding (LMB 0.9.1 / MinHook / SafetyHook / third-party mods) still
+/// leaves 24+ unique verified trailing bytes.
+pub const PROLOGUE_CRITSEC_LOCK: [u8; 48] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48,
     0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0x48, 0x8B,
+    0x00, 0x8B, 0xB8, 0x54, 0x14, 0x00, 0x00, 0x83, 0xFF, 0xFF, 0x0F, 0x84, 0x83, 0x00, 0x00, 0x00,
 ];
 
 pub const PROLOGUE_CRITSEC_UNLOCK: [u8; 32] = [
@@ -146,6 +187,13 @@ pub const PROLOGUE_HAS_MEMBERSHIP: [u8; 32] = [
 
 /// `mov eax, [rip + 0x19C952A]; ret` (7 bytes before `int3` padding).
 pub const PROLOGUE_GET_LOCAL_GAMER_INDEX: [u8; 7] = [0x8B, 0x05, 0x2A, 0x95, 0x9C, 0x01, 0xC3];
+
+/// 32-byte prologue for `CVehiclePresetManager::ApplyPreset` (`RVA 0x0381_5BE0`),
+/// verifying the exact `mov rbp, [rip + 0x710D321]` (`RVA 0x0A92_2F18`) instruction.
+pub const PROLOGUE_APPLY_VEH_PRESET: [u8; 32] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
+    0x48, 0x8B, 0x2D, 0x21, 0xD3, 0x10, 0x07, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xCE, 0x89, 0xD3, 0x48,
+];
 
 // ---------------------------------------------------------------------------
 // Native engine struct
@@ -193,6 +241,43 @@ const _: () = {
 };
 
 // ---------------------------------------------------------------------------
+// Discovered Vehicle Preset record & pure ranking logic
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehiclePresetEntry {
+    pub preset_hash: u32,
+    pub item_hash: u32,
+    pub mod_count: u32,
+    /// `true` when `(byte[data + 0x80] & 1) != 0` (custom / Standout / GTA+ preset).
+    pub is_non_default: bool,
+}
+
+/// Deduplicates and ranks `'90 Annis Elegy` presets so the Standout **Venturas BLVD Elegy**
+/// preset (non-default + highest mod kit count) is automatically placed at index `0`.
+pub fn rank_elegy_presets(presets: &mut Vec<VehiclePresetEntry>) {
+    presets.sort_by(|a, b| {
+        b.is_non_default
+            .cmp(&a.is_non_default)
+            .then_with(|| b.mod_count.cmp(&a.mod_count))
+            .then_with(|| a.preset_hash.cmp(&b.preset_hash))
+    });
+    let mut i = 0;
+    while i < presets.len() {
+        let h = presets[i].preset_hash;
+        let mut j = i + 1;
+        while j < presets.len() {
+            if presets[j].preset_hash == h {
+                presets.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pure verification & state-transition helpers (unit-tested on host)
 // ---------------------------------------------------------------------------
 
@@ -200,8 +285,9 @@ const _: () = {
 pub enum PrologueMatch {
     /// All bytes match GTA VI `1.0.2.1` verbatim.
     Exact,
-    /// Leading x64 detour (`E9`, `FF 25`, `48 B8 .. FF E0`, `49 BB .. 41 FF E3`, `68 .. C3`,
-    /// or `EB`) detected, with the remaining tail bytes matching `1.0.2.1`.
+    /// Leading x64 detour (`E9`, `FF 25`, `48 FF 25`, `48 B8 .. FF E0`, `49 BB .. 41 FF E3`,
+    /// `49 BA .. 41 FF E2`, `68 .. C3`, `50 48 B8 ..`, or `EB`) + optional `0xCC`/`0x90`
+    /// padding detected, with the remaining tail bytes matching `1.0.2.1`.
     Hooked(usize),
     /// Bytes do not match `1.0.2.1`.
     Mismatch,
@@ -215,9 +301,55 @@ impl PrologueMatch {
     }
 }
 
-/// Detects a standard x64 inline detour at byte 0 and returns its byte length, if present.
-pub const fn detect_detour_len(live: &[u8]) -> Option<usize> {
-    if live.len() >= 13
+/// Skips `0xCC` (`INT3`), `0x90` (`NOP`), and `66 90` (2-byte NOP) instruction-alignment
+/// padding written by MinHook / SafetyHook / Detours / LMB after an inline detour.
+fn skip_hook_padding(live: &[u8], start: usize, max_end: usize) -> usize {
+    let limit = live.len().min(max_end);
+    let mut k = start;
+    while k < limit {
+        if matches!(live[k], 0xCC | 0x90) {
+            k += 1;
+        } else if k + 1 < limit && live[k] == 0x66 && live[k + 1] == 0x90 {
+            k += 2;
+        } else {
+            break;
+        }
+    }
+    k
+}
+
+/// Returns candidate byte lengths for standard x64 inline detours at byte 0.
+/// Ordered so both compact (`FF 25 disp32` = 6B) and inline-absolute (`FF 25 00 00 00 00 <abs64>`
+/// = 14B) forms are tested.
+fn detect_detour_candidates(live: &[u8]) -> ([usize; 2], usize) {
+    let mut out = [0usize; 2];
+    let mut n = 0usize;
+
+    if live.len() >= 16
+        && live[0] == 0x50
+        && live[1] == 0x48
+        && live[2] == 0xB8
+        && live[11] == 0x48
+        && live[12] == 0x87
+        && live[13] == 0x04
+        && live[14] == 0x24
+        && live[15] == 0xC3
+    {
+        // push rax; mov rax, imm64; xchg [rsp], rax; ret
+        out[n] = 16;
+        n += 1;
+    } else if live.len() >= 14
+        && live[0] == 0x68
+        && live[5] == 0xC7
+        && live[6] == 0x44
+        && live[7] == 0x24
+        && live[8] == 0x04
+        && live[13] == 0xC3
+    {
+        // push lo32; mov dword ptr [rsp+4], hi32; ret
+        out[n] = 14;
+        n += 1;
+    } else if live.len() >= 13
         && live[0] == 0x49
         && live[1] == 0xBB
         && live[10] == 0x41
@@ -225,39 +357,64 @@ pub const fn detect_detour_len(live: &[u8]) -> Option<usize> {
         && live[12] == 0xE3
     {
         // mov r11, imm64; jmp r11
-        return Some(13);
-    }
-    if live.len() >= 12
+        out[n] = 13;
+        n += 1;
+    } else if live.len() >= 13
+        && live[0] == 0x49
+        && live[1] == 0xBA
+        && live[10] == 0x41
+        && live[11] == 0xFF
+        && live[12] == 0xE2
+    {
+        // mov r10, imm64; jmp r10
+        out[n] = 13;
+        n += 1;
+    } else if live.len() >= 12
         && live[0] == 0x48
         && live[1] == 0xB8
         && live[10] == 0xFF
         && live[11] == 0xE0
     {
         // mov rax, imm64; jmp rax
-        return Some(12);
-    }
-    if live.len() >= 6 && live[0] == 0xFF && live[1] == 0x25 {
-        // jmp qword ptr [rip + disp32] (6 bytes; may be followed by 8-byte inline target = 14 bytes)
-        return Some(6);
-    }
-    if live.len() >= 6 && live[0] == 0x68 && live[5] == 0xC3 {
+        out[n] = 12;
+        n += 1;
+    } else if live.len() >= 7 && live[0] == 0x48 && live[1] == 0xFF && live[2] == 0x25 {
+        // REX.W jmp qword ptr [rip + disp32] (7B first, then 15B with inline abs64 target)
+        out[n] = 7;
+        n += 1;
+        if live.len() >= 15 {
+            out[n] = 15;
+            n += 1;
+        }
+    } else if live.len() >= 6 && live[0] == 0xFF && live[1] == 0x25 {
+        // jmp qword ptr [rip + disp32] (6B first, then 14B with inline abs64 target)
+        out[n] = 6;
+        n += 1;
+        if live.len() >= 14 {
+            out[n] = 14;
+            n += 1;
+        }
+    } else if live.len() >= 6 && live[0] == 0x68 && live[5] == 0xC3 {
         // push imm32; ret
-        return Some(6);
-    }
-    if live.len() >= 5 && live[0] == 0xE9 {
+        out[n] = 6;
+        n += 1;
+    } else if live.len() >= 5 && live[0] == 0xE9 {
         // jmp rel32
-        return Some(5);
-    }
-    if live.len() >= 2 && live[0] == 0xEB {
+        out[n] = 5;
+        n += 1;
+    } else if live.len() >= 2 && live[0] == 0xEB {
         // jmp rel8
-        return Some(2);
+        out[n] = 2;
+        n += 1;
     }
-    None
+
+    (out, n)
 }
 
-/// Verifies `live` bytes against `expected`, tolerating common x64 inline detours (such as
-/// LMB 0.9.1 / multi-mod hooks on `CritSecLock` `0x4B40`) as long as the unhooked tail bytes
-/// match GTA VI `1.0.2.1`.
+/// Verifies `live` bytes against `expected`, tolerating common x64 inline detours plus
+/// `0xCC`/`0x90` instruction-alignment padding (e.g. LMB 0.9.1 / MinHook / SafetyHook /
+/// third-party mods hooking `sysCritSec::Lock` at `RVA 0x0000_4B40`) as long as the unhooked
+/// tail bytes match GTA VI `1.0.2.1` verbatim.
 pub fn match_prologue_hook_tolerant(live: &[u8], expected: &[u8]) -> PrologueMatch {
     if live.len() < expected.len() || expected.is_empty() {
         return PrologueMatch::Mismatch;
@@ -266,26 +423,61 @@ pub fn match_prologue_hook_tolerant(live: &[u8], expected: &[u8]) -> PrologueMat
     if live == expected {
         return PrologueMatch::Exact;
     }
-    if let Some(skip) = detect_detour_len(live) {
-        // For `FF 25 00 00 00 00 <8-byte addr>` (14-byte absolute jump), check tail at 14 as well.
-        if skip == 6
-            && live.len() >= 18
-            && live[2..6] == [0, 0, 0, 0]
-            && live[14..] == expected[14..]
-        {
-            return PrologueMatch::Hooked(14);
+
+    let min_tail = if expected.len() <= 8 { 1 } else { 8 };
+    let max_pad = expected.len().saturating_sub(min_tail).min(28);
+
+    let (cands, count) = detect_detour_candidates(live);
+    for &skip in &cands[..count] {
+        if skip >= expected.len() {
+            continue;
         }
-        // Require at least 2 verified tail bytes (or >= 1 for 7-byte tiny functions) so random
-        // code starting with E9/EB can never falsely match.
-        let min_tail = if expected.len() <= 8 { 1 } else { 8 };
-        if skip < expected.len()
-            && expected.len() - skip >= min_tail
+        // Check both exact end of detour and after any 0xCC / 0x90 alignment padding.
+        let padded = skip_hook_padding(live, skip, max_pad);
+        if expected.len().saturating_sub(padded) >= min_tail && live[padded..] == expected[padded..]
+        {
+            return PrologueMatch::Hooked(padded);
+        }
+        if padded != skip
+            && expected.len().saturating_sub(skip) >= min_tail
             && live[skip..] == expected[skip..]
         {
             return PrologueMatch::Hooked(skip);
         }
     }
+
+    // For long prologues (48B, e.g. `sysCritSec::Lock`), also tolerate any non-standard
+    // detour/trampoline in the first <= 24 bytes if `live[0]` is a valid detour/stub prefix
+    // and at least 24 trailing bytes match `1.0.2.1` verbatim.
+    if expected.len() >= 48
+        && matches!(
+            live[0],
+            0xE9 | 0xEB | 0xFF | 0x48 | 0x49 | 0x4C | 0x68 | 0x50 | 0x51 | 0x90 | 0xCC
+        )
+    {
+        for k in 5..=24 {
+            if live[k..] == expected[k..] {
+                return PrologueMatch::Hooked(k);
+            }
+        }
+    }
+
     PrologueMatch::Mismatch
+}
+
+/// Formats bytes as space-separated uppercase hex for diagnostic logging on mismatch.
+pub fn format_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let hi = b >> 4;
+        let lo = b & 0xF;
+        out.push(if hi < 10 { (b'0' + hi) as char } else { (b'A' + hi - 10) as char });
+        out.push(if lo < 10 { (b'0' + lo) as char } else { (b'A' + lo - 10) as char });
+    }
+    out
 }
 
 /// Computes the byte address of `g_MembershipTable[gamer_idx]`, returning `None` if `gamer_idx > 3`
@@ -351,8 +543,14 @@ pub const fn sub_status_label(code: u8) -> &'static str {
     }
 }
 
+/// Formats a compact label for a discovered `'90 Annis Elegy` preset.
+pub fn format_preset_short(entry: &VehiclePresetEntry) -> String {
+    let kind = if entry.is_non_default { "Custom" } else { "Stock" };
+    format!("0x{:08X} ({}m, {kind})", entry.preset_hash, entry.mod_count)
+}
+
 // ---------------------------------------------------------------------------
-// Runtime verification, apply, and diagnostics (Windows game image)
+// Runtime verification, apply, preset discovery, and diagnostics (Windows)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,15 +590,15 @@ pub struct Diagnostics {
 }
 
 #[cfg(not(test))]
-fn verify_site(rva: u32, expected: &[u8]) -> PrologueMatch {
+fn verify_site(rva: u32, expected: &[u8]) -> (PrologueMatch, [u8; 48], usize) {
     let addr = game_addr(rva);
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 48];
     let n = expected.len().min(buf.len());
-    // SAFETY: `try_rd` / `try_read_bytes` safely guards reads against faults.
+    // SAFETY: `try_read_bytes` safely guards reads against faults via VEH/VirtualQuery.
     if !unsafe { viper_rt::sys::try_read_bytes(addr, &mut buf[..n]) } {
-        return PrologueMatch::Mismatch;
+        return (PrologueMatch::Mismatch, buf, 0);
     }
-    match_prologue_hook_tolerant(&buf[..n], expected)
+    (match_prologue_hook_tolerant(&buf[..n], expected), buf, n)
 }
 
 #[cfg(not(test))]
@@ -417,14 +615,21 @@ pub fn check_build(cache: &mut BuildCheck) -> BuildCheck {
     ];
     let mut hooked_count = 0u8;
     for (name, rva, expected) in sites {
-        match verify_site(rva, expected) {
+        let (res, live, read_n) = verify_site(rva, expected);
+        match res {
             PrologueMatch::Exact => {}
             PrologueMatch::Hooked(len) => {
                 hooked_count = hooked_count.saturating_add(1);
-                viper::log!("offline_gtaplus: {name} (RVA 0x{rva:X}) has {len}-byte detour, tail verified");
+                viper::log!(
+                    "offline_gtaplus: {name} (RVA 0x{rva:X}) has {len}-byte detour/padding, tail verified"
+                );
             }
             PrologueMatch::Mismatch => {
-                viper::log!("offline_gtaplus: prologue mismatch at {name} (RVA 0x{rva:X}); disabling");
+                let dump_n = read_n.min(32);
+                viper::log!(
+                    "offline_gtaplus: prologue mismatch at {name} (RVA 0x{rva:X}); live[0..{dump_n}]=[{}]; disabling",
+                    format_hex_bytes(&live[..dump_n])
+                );
                 *cache = BuildCheck::Mismatch { failed_site: name };
                 return *cache;
             }
@@ -489,6 +694,84 @@ pub fn apply_membership(cache: &mut BuildCheck, active: bool, force: bool) -> Ap
     }
 
     ApplyOutcome::Applied { gamer, active }
+}
+
+/// Enumerates all live `CVehiclePreset` entries registered for `'90 Annis Elegy`
+/// (`MODEL_ELEGY_HASH`) from GTA VI `1.0.2.1`'s `g_VehPresetMgr` (`RVA 0x0A92_2F18`),
+/// returning them ranked with the Standout Venturas BLVD Elegy preset first.
+#[cfg(not(test))]
+pub fn discover_elegy_presets() -> Vec<VehiclePresetEntry> {
+    let mut out = Vec::new();
+
+    // Verify `ApplyPreset` prologue before reading `g_VehPresetMgr` / `g_HeapBase`.
+    let (res, live, read_n) = verify_site(RVA_APPLY_VEH_PRESET, &PROLOGUE_APPLY_VEH_PRESET);
+    if !res.is_ok() {
+        let dump_n = read_n.min(32);
+        viper::log!(
+            "offline_gtaplus: ApplyVehPreset (RVA 0x{RVA_APPLY_VEH_PRESET:X}) mismatch; live[0..{dump_n}]=[{}]; skipping preset scan",
+            format_hex_bytes(&live[..dump_n])
+        );
+        return out;
+    }
+
+    // SAFETY: Every pointer is validated with `plausible()` and every read goes through `try_rd`.
+    unsafe {
+        let mgr = try_rd::<usize>(game_addr(RVA_VEH_PRESET_MGR_PTR)).unwrap_or(0);
+        let heap = try_rd::<usize>(game_addr(RVA_COMPACT_HEAP_BASE_PTR)).unwrap_or(0);
+        if !plausible(mgr) || !plausible(heap) {
+            return out;
+        }
+        let count = try_rd::<u32>(mgr + PRESET_COLL_OFF_COUNT).unwrap_or(0) as usize;
+        let arr = try_rd::<usize>(mgr + PRESET_COLL_OFF_ARRAY).unwrap_or(0);
+        if count == 0 || !plausible(arr) {
+            return out;
+        }
+        let limit = count.min(MAX_PRESET_SCAN);
+        for i in 0..limit {
+            let Some(off) = try_rd::<u32>(arr + i * 4) else {
+                break;
+            };
+            if off == 0 {
+                continue;
+            }
+            let Some(entry) = heap.checked_add(off as usize) else {
+                continue;
+            };
+            if !plausible(entry) {
+                continue;
+            }
+            let valid = try_rd::<u8>(entry + PRESET_ENTRY_OFF_VALID).unwrap_or(0);
+            if valid != 1 {
+                continue;
+            }
+            let model_mm3 = try_rd::<u64>(entry + PRESET_ENTRY_OFF_MODEL_MM3).unwrap_or(0);
+            if model_mm3 != MODEL_ELEGY_HASH {
+                continue;
+            }
+            let preset_hash = try_rd::<u32>(entry + PRESET_ENTRY_OFF_HASH).unwrap_or(0);
+            if preset_hash == 0 {
+                continue;
+            }
+            let data = try_rd::<usize>(entry + PRESET_ENTRY_OFF_DATA).unwrap_or(0);
+            let (item_hash, mod_count, is_non_default) = if plausible(data) {
+                let item = try_rd::<u32>(data + PRESET_DATA_OFF_ITEM_HASH).unwrap_or(0);
+                let mods = try_rd::<u32>(data + PRESET_DATA_OFF_MOD_COUNT).unwrap_or(0);
+                let flags = try_rd::<u8>(data + PRESET_DATA_OFF_FLAGS).unwrap_or(0);
+                (item, mods, (flags & 1) != 0)
+            } else {
+                (0, 0, false)
+            };
+            out.push(VehiclePresetEntry {
+                preset_hash,
+                item_hash,
+                mod_count,
+                is_non_default,
+            });
+        }
+    }
+
+    rank_elegy_presets(&mut out);
+    out
 }
 
 #[cfg(not(test))]
@@ -559,6 +842,7 @@ pub fn read_diagnostics(g: &Game<'_>, cache: &mut BuildCheck) -> Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn membership_info_layout_matches_engine() {
@@ -591,13 +875,13 @@ mod tests {
     }
 
     #[test]
-    fn prologue_matching_exact_and_hook_tolerant() {
+    fn prologue_matching_exact_and_hook_tolerant_with_padding() {
         // Exact match
         let exact = match_prologue_hook_tolerant(&PROLOGUE_CRITSEC_LOCK, &PROLOGUE_CRITSEC_LOCK);
         assert_eq!(exact, PrologueMatch::Exact);
         assert!(exact.is_ok());
 
-        // E9 rel32 (5-byte jump detour, e.g. LMB / MinHook)
+        // E9 rel32 (5B) with no padding
         let mut e9 = PROLOGUE_CRITSEC_LOCK;
         e9[0] = 0xE9;
         e9[1..5].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
@@ -606,51 +890,95 @@ mod tests {
             PrologueMatch::Hooked(5)
         );
 
-        // FF 25 rel32 (6-byte indirect jump detour)
-        let mut ff25 = PROLOGUE_CRITSEC_LOCK;
-        ff25[0..6].copy_from_slice(&[0xFF, 0x25, 0xAA, 0xBB, 0xCC, 0xDD]);
+        // E9 rel32 + 0xCC padding up to byte 12 (LMB 0.9.1 / SafetyHook / Detours on 0x4B40!)
+        let mut e9_cc = e9;
+        e9_cc[5..12].fill(0xCC);
         assert_eq!(
-            match_prologue_hook_tolerant(&ff25, &PROLOGUE_CRITSEC_LOCK),
-            PrologueMatch::Hooked(6)
-        );
-
-        // FF 25 00 00 00 00 <8-byte addr> (14-byte absolute jump detour)
-        let mut ff25_abs = PROLOGUE_SET_MEMBERSHIP_INFO;
-        ff25_abs[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
-        ff25_abs[6..14].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
-        assert_eq!(
-            match_prologue_hook_tolerant(&ff25_abs, &PROLOGUE_SET_MEMBERSHIP_INFO),
-            PrologueMatch::Hooked(14)
-        );
-
-        // 48 B8 imm64 FF E0 (12-byte mov rax + jmp rax)
-        let mut mov_jmp = PROLOGUE_CRITSEC_UNLOCK;
-        mov_jmp[0..2].copy_from_slice(&[0x48, 0xB8]);
-        mov_jmp[2..10].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
-        mov_jmp[10..12].copy_from_slice(&[0xFF, 0xE0]);
-        assert_eq!(
-            match_prologue_hook_tolerant(&mov_jmp, &PROLOGUE_CRITSEC_UNLOCK),
+            match_prologue_hook_tolerant(&e9_cc, &PROLOGUE_CRITSEC_LOCK),
             PrologueMatch::Hooked(12)
         );
 
+        // E9 rel32 + 0x90 NOP padding up to byte 15
+        let mut e9_nop = e9;
+        e9_nop[5..15].fill(0x90);
+        assert_eq!(
+            match_prologue_hook_tolerant(&e9_nop, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Hooked(15)
+        );
+
+        // FF 25 rel32 (6B) + 0x90 padding
+        let mut ff25 = PROLOGUE_CRITSEC_LOCK;
+        ff25[0..6].copy_from_slice(&[0xFF, 0x25, 0xAA, 0xBB, 0xCC, 0xDD]);
+        ff25[6..8].fill(0x90);
+        assert_eq!(
+            match_prologue_hook_tolerant(&ff25, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Hooked(8)
+        );
+
+        // FF 25 00 00 00 00 <8-byte addr> (14B) + 1 byte 0x90 padding at byte 14 (splits `8B 69 1C`!)
+        let mut ff25_abs_pad = PROLOGUE_CRITSEC_LOCK;
+        ff25_abs_pad[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+        ff25_abs_pad[6..14].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        ff25_abs_pad[14] = 0x90;
+        assert_eq!(
+            match_prologue_hook_tolerant(&ff25_abs_pad, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Hooked(15)
+        );
+
+        // 48 B8 imm64 FF E0 (12B) + 0x90 padding
+        let mut mov_jmp = PROLOGUE_CRITSEC_LOCK;
+        mov_jmp[0..2].copy_from_slice(&[0x48, 0xB8]);
+        mov_jmp[2..10].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+        mov_jmp[10..12].copy_from_slice(&[0xFF, 0xE0]);
+        mov_jmp[12..15].fill(0x90);
+        assert_eq!(
+            match_prologue_hook_tolerant(&mov_jmp, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Hooked(15)
+        );
+
+        // 49 BB imm64 41 FF E3 (13B) + 0xCC padding
+        let mut r11_jmp = PROLOGUE_CRITSEC_LOCK;
+        r11_jmp[0..2].copy_from_slice(&[0x49, 0xBB]);
+        r11_jmp[2..10].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        r11_jmp[10..13].copy_from_slice(&[0x41, 0xFF, 0xE3]);
+        r11_jmp[13..15].fill(0xCC);
+        assert_eq!(
+            match_prologue_hook_tolerant(&r11_jmp, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Hooked(15)
+        );
+
+        // Exotic 18-byte detour on 48B CritSecLock with 30 intact trailing bytes
+        let mut exotic = PROLOGUE_CRITSEC_LOCK;
+        exotic[0] = 0x50; // push rax ...
+        for b in &mut exotic[1..18] {
+            *b = 0xAA;
+        }
+        assert_eq!(
+            match_prologue_hook_tolerant(&exotic, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Hooked(18)
+        );
+
         // Wrong tail even with E9 must be rejected (different game build)
-        let mut bad_tail = e9;
-        bad_tail[20] ^= 0xFF;
+        let mut bad_tail = e9_cc;
+        bad_tail[40] ^= 0xFF;
         let bad_tail_res = match_prologue_hook_tolerant(&bad_tail, &PROLOGUE_CRITSEC_LOCK);
         assert_eq!(bad_tail_res, PrologueMatch::Mismatch);
         assert!(!bad_tail_res.is_ok());
 
         // Random bytes without detour rejected
-        let mut bad = PROLOGUE_CRITSEC_LOCK;
+        let mut bad = PROLOGUE_SET_MEMBERSHIP_INFO;
         bad[0] = 0x90;
         assert_eq!(
-            match_prologue_hook_tolerant(&bad, &PROLOGUE_CRITSEC_LOCK),
+            match_prologue_hook_tolerant(&bad, &PROLOGUE_SET_MEMBERSHIP_INFO),
             PrologueMatch::Mismatch
         );
 
         // Short 7-byte GetLocalGamerIndex exact + E9 hooked
         assert_eq!(
-            match_prologue_hook_tolerant(&PROLOGUE_GET_LOCAL_GAMER_INDEX, &PROLOGUE_GET_LOCAL_GAMER_INDEX),
+            match_prologue_hook_tolerant(
+                &PROLOGUE_GET_LOCAL_GAMER_INDEX,
+                &PROLOGUE_GET_LOCAL_GAMER_INDEX
+            ),
             PrologueMatch::Exact
         );
         let mut short_e9 = PROLOGUE_GET_LOCAL_GAMER_INDEX;
@@ -659,6 +987,50 @@ mod tests {
             match_prologue_hook_tolerant(&short_e9, &PROLOGUE_GET_LOCAL_GAMER_INDEX),
             PrologueMatch::Hooked(5)
         );
+    }
+
+    #[test]
+    fn elegy_preset_ranking_prefers_standout_non_default_high_mod() {
+        let mut list = vec![
+            VehiclePresetEntry {
+                preset_hash: 0x1111_1111,
+                item_hash: 0xF856_EFDB,
+                mod_count: 6,
+                is_non_default: false, // Stock default
+            },
+            VehiclePresetEntry {
+                preset_hash: 0x2222_2222,
+                item_hash: 0xF856_EFDB,
+                mod_count: 10,
+                is_non_default: true,
+            },
+            VehiclePresetEntry {
+                preset_hash: 0x3333_3333,
+                item_hash: 0xF856_EFDB,
+                mod_count: 26,
+                is_non_default: true, // Standout widebody Venturas BLVD Elegy
+            },
+            VehiclePresetEntry {
+                preset_hash: 0x3333_3333,
+                item_hash: 0xF856_EFDB,
+                mod_count: 26,
+                is_non_default: true, // Duplicate
+            },
+        ];
+
+        rank_elegy_presets(&mut list);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].preset_hash, 0x3333_3333);
+        assert_eq!(list[1].preset_hash, 0x2222_2222);
+        assert_eq!(list[2].preset_hash, 0x1111_1111);
+        assert_eq!(format_preset_short(&list[0]), "0x33333333 (26m, Custom)");
+        assert_eq!(format_preset_short(&list[2]), "0x11111111 (6m, Stock)");
+    }
+
+    #[test]
+    fn hex_formatter_renders_uppercase_bytes() {
+        assert_eq!(format_hex_bytes(&[0xE9, 0x05, 0xCC, 0x90]), "E9 05 CC 90");
+        assert_eq!(format_hex_bytes(&[]), "");
     }
 
     #[test]

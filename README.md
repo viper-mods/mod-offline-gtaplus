@@ -9,13 +9,14 @@ In GTA VI `1.0.2.1`, `CEntitlementManager`'s XStore provider only checks `specia
 ## Features
 
 - **Default ON** when installed (persisted via `mods/viper-offline-gtaplus/store.txt`).
-- **Zero code patches & hook-tolerant prologue verification** (accepts `E9` / `FF 25` detours on shared routines like `sysCritSec::Lock`).
+- **Zero code patches & hook-tolerant prologue verification** (accepts `E9` / `FF 25` / `48 B8` / `49 BB` detours + `0xCC`/`0x90` padding on shared routines like `sysCritSec::Lock`).
 - **Standardized Mod Menu** (auto-assigned a free `F5`–`F12` key in VIper's **Key Bindings** tab):
   - `GTA+ Offline Entitlement` ON/OFF toggle
   - Live status & entitlement diagnostics (`HasMem`, `Ent(sub)`, `Unlock(01BAD7D5)`, `SubSt`, `Bit18`)
   - `Re-Apply Entitlement Now`
   - `Warp to Caledonia Blvd Garage` (`-670.7, 1385.5, 3.7`, Crosstown)
-  - `Spawn '90 Annis Elegy` (clean vehicle request, no cheats stat)
+  - `Spawn Venturas BLVD Elegy` (one-click streaming spawn + native `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH` using live `CVehiclePresetManager` discovery, no cheats stat)
+  - `Elegy Preset` selector (cycles discovered `'90 Annis Elegy` custom presets & stock)
 
 ## Build
 
