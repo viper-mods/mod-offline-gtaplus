@@ -1,6 +1,7 @@
 //! Native GTA VI `1.0.2.1` GTA+ offline entitlement bridge via Rockstar's own
 //! `rlScMembership::SetMembershipInfo` event pipeline (zero code patches), plus live
-//! `CVehiclePresetManager` preset discovery for the Venturas BLVD Elegy.
+//! `CVehiclePresetManager` preset discovery and safe async full-ECS spawning for the
+//! Venturas BLVD Elegy (`0xCBDEC502`).
 //!
 //! How GTA VI `1.0.2.1` gates GTA+ rewards (*"Collect your Venturas BLVD Elegy"* `0x93812CA8`
 //! after Chapter 3's *"Car Service"* `0x2A54BD24` + Caledonia Boulevard Garage):
@@ -16,10 +17,12 @@
 //!   `rlScMembershipEvent` (`RVA 0x3DBB6E0`) to `GtaPlusProvider::OnMembershipEvent`
 //!   (`RVA 0x292AB90`), driving the game's full native entitlement cascade for `0x03DB484E`
 //!   (`joaat("subscription")`) and UnlockMgr hash `0x01BAD7D5`.
-//! - Standout / custom vehicle presets (including the Venturas BLVD Elegy on `'90 Annis Elegy`
-//!   `0xD3A19CECE719C563`) are registered in `g_VehPresetMgr` (`RVA 0x0A922F18`, compact heap
-//!   base `RVA 0x0AB83EC0`) and applied via `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH`
-//!   (`0x6641A3E95C5A9BCF`).
+//! - Standout / custom vehicle presets (including the Venturas BLVD Elegy `0xCBDEC502` on
+//!   `'90 Annis Elegy` `0xD3A19CECE719C563`) are registered in `g_VehPresetMgr`
+//!   (`RVA 0x0A922F18`, compact heap base `RVA 0x0AB83EC0`) and applied via
+//!   `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH` (`0x6641A3E95C5A9BCF`) — which requires a
+//!   full vehicle with ECS customization component `0x1E` (`RVA 0x04E68150`) created via
+//!   RAGE9's async `VehicleCreate_AsyncRequest` (`RVA 0x007920B0`).
 
 use alloc::format;
 use alloc::string::String;
@@ -27,13 +30,23 @@ use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
 
 #[cfg(not(test))]
+use alloc::boxed::Box;
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+#[cfg(not(test))]
 use viper::commands::Args;
 #[cfg(not(test))]
-use viper::Game;
+use viper::{Game, Vec3};
 #[cfg(not(test))]
-use viper_rt::engine::plausible;
+use viper_rt::engine::{self, plausible};
+#[cfg(not(test))]
+use viper_rt::layout::game as layout;
+#[cfg(not(test))]
+use viper_rt::layout::game::vehicle_params as vp;
 #[cfg(not(test))]
 use viper_rt::link::game_addr;
+#[cfg(not(test))]
+use viper_rt::math;
 
 /// Safe unaligned read from game memory backed by `viper_rt::sys::try_read_bytes`.
 #[cfg(not(test))]
@@ -67,6 +80,20 @@ pub const RVA_GET_LOCAL_GAMER_INDEX: u32 = 0x0526_8620;
 pub const RVA_HAS_MEMBERSHIP: u32 = 0x019C_F6B0;
 /// `bool CVehiclePresetManager::ApplyPreset(CVehicle* veh, u32 flags, u32 preset_hash, void* overrides)`
 pub const RVA_APPLY_VEH_PRESET: u32 = 0x0381_5BE0;
+/// `i32 VehicleCreate_AsyncRequest(Functor* created, Functor* failed, VehicleParams* p, Functor* extra)`
+pub const RVA_VEHICLE_CREATE_REQUEST: u32 = 0x0079_20B0;
+/// No-op callback stub passed in unused `VehicleCreate_AsyncRequest` functors.
+#[cfg(not(test))]
+pub const RVA_NULLSUB: u32 = 0x0000_4380;
+/// `void* GetVehicleModComponent(u32 ecs_entity_id)`: returns NULL if ECS component `0x1E`
+/// is not attached (which would crash `ApplyPreset` at `RVA 0x3815DCB`).
+pub const RVA_ECS_GET_MOD_COMP: u32 = 0x04E6_8150;
+
+/// Offset of `m_ecEntityId` (`u32`) inside `CVehicle` (`0x143815DBD: mov ecx, [rdi + 0x9c]`).
+pub const VEHICLE_OFF_ECS_ID: usize = 0x9C;
+/// Valid ECS pool type mask & expected tag checked at `0x144E68152..0x144E68157`.
+pub const ECS_POOL_MASK: u32 = 0x003E_0000;
+pub const ECS_POOL_VEHICLE_TAG: u32 = 0x0004_0000;
 
 /// `u8`: set to `1` once `g_MembershipTable` has been initialized (`0x1458934F5`).
 pub const RVA_MEMBERSHIP_INIT_FLAG: u32 = 0x0989_0F90;
@@ -128,7 +155,7 @@ pub const MEMBERSHIP_STATE_READY: u32 = 2;
 pub const MEMBERSHIP_SOURCE_LOCAL: u32 = 1;
 
 // ---------------------------------------------------------------------------
-// Verified GTA VI 1.0.2.1 native, model & content hashes
+// Verified GTA VI 1.0.2.1 native, model, preset & content hashes
 // ---------------------------------------------------------------------------
 
 /// `(u32 content_hash) -> u8`: wraps `CheckEntitlementStatus(g_EntitlementMgr, &hash)` (`RVA 0x03CCDD30`).
@@ -142,6 +169,11 @@ pub const HASH_APPLY_VEHICLE_PRESET_BY_HASH: u64 = 0x6641_A3E9_5C5A_9BCF;
 
 /// Verified GTA VI `1.0.2.1` archetype MurmurHash3-64 for `'90 Annis Elegy` (`elegy`).
 pub const MODEL_ELEGY_HASH: u64 = 0xD3A1_9CEC_E719_C563;
+
+/// Exact Venturas BLVD Elegy `CVehiclePreset` hash (`0xCBDEC502`, 187 mods, `item=0x6E011784`),
+/// cross-verified from Caledonia Boulevard Garage script data (`(-673.17, 1382.73, 2.37)`)
+/// and live `g_VehPresetMgr` enumeration.
+pub const PRESET_VENTURAS_BLVD_ELEGY: u32 = 0xCBDE_C502;
 
 /// `joaat("subscription")` — top-level content hash gated by `0x24FBBFB7` (`gtaplus`).
 pub const HASH_CONTENT_SUBSCRIPTION: u32 = 0x03DB_484E;
@@ -161,14 +193,17 @@ pub const STORY_NODE_VENTURAS_ELEGY: u32 = 0x9381_2CA8;
 // Verified prologues from GTA VI 1.0.2.1 (`game_scarlett_master.exe`)
 // ---------------------------------------------------------------------------
 
+/// 9-byte Xbox Scarlett `mov rax, qword ptr gs:[0x58]` TLS load that VODKA/LARP rewrites
+/// in-place to `call rel32; nop dword ptr [rax]` (`E8 xx xx xx xx 0F 1F 40 00`).
+const XBOX_GS_TLS_LOAD: [u8; 9] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+
 pub const PROLOGUE_SET_MEMBERSHIP_INFO: [u8; 32] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78, 0x80, 0x79, 0x28, 0x00,
     0x44, 0x8B, 0x35, 0x09, 0x5E, 0xAD, 0x05, 0x4C, 0x89, 0xCB, 0x44, 0x89, 0xC5, 0x48, 0x89, 0xD7,
 ];
 
-/// 48-byte prologue for `sysCritSec::Lock` (`RVA 0x0000_4B40`) so even a 16-24 byte detour
-/// plus `0xCC`/`0x90` padding (LMB 0.9.1 / MinHook / SafetyHook / third-party mods) still
-/// leaves 24+ unique verified trailing bytes.
+/// 48-byte prologue for `sysCritSec::Lock` (`RVA 0x0000_4B40`).
+/// Bytes `18..27` are `mov rax, gs:[0x58]` (rewritten in-place by VODKA/LARP to `call rel32; nop4`).
 pub const PROLOGUE_CRITSEC_LOCK: [u8; 48] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48,
     0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0x48, 0x8B,
@@ -193,6 +228,18 @@ pub const PROLOGUE_GET_LOCAL_GAMER_INDEX: [u8; 7] = [0x8B, 0x05, 0x2A, 0x95, 0x9
 pub const PROLOGUE_APPLY_VEH_PRESET: [u8; 32] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
     0x48, 0x8B, 0x2D, 0x21, 0xD3, 0x10, 0x07, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xCE, 0x89, 0xD3, 0x48,
+];
+
+/// 32-byte prologue for `VehicleCreate_AsyncRequest` (`RVA 0x0079_20B0`).
+pub const PROLOGUE_VEHICLE_CREATE_REQUEST: [u8; 32] = [
+    0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0xC4, 0xC1, 0x7C, 0x10, 0x01, 0x4C, 0x8D, 0x4C, 0x24,
+    0x60, 0xC4, 0xC1, 0x7C, 0x11, 0x01, 0xC5, 0xFC, 0x10, 0x02, 0x48, 0x8D, 0x54, 0x24, 0x40, 0xC5,
+];
+
+/// 32-byte prologue for `GetVehicleModComponent` (`RVA 0x04E6_8150`, ECS component `0x1E`).
+pub const PROLOGUE_ECS_GET_MOD_COMP: [u8; 32] = [
+    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1,
+    0xFF, 0xFF, 0x01, 0x00, 0x0F, 0xAF, 0x0D, 0x79, 0x5E, 0xD5, 0x05, 0x48, 0x8B, 0x05, 0x7E, 0x5E,
 ];
 
 // ---------------------------------------------------------------------------
@@ -253,12 +300,27 @@ pub struct VehiclePresetEntry {
     pub is_non_default: bool,
 }
 
-/// Deduplicates and ranks `'90 Annis Elegy` presets so the Standout **Venturas BLVD Elegy**
-/// preset (non-default + highest mod kit count) is automatically placed at index `0`.
+impl VehiclePresetEntry {
+    pub const fn venturas_blvd_fallback() -> Self {
+        Self {
+            preset_hash: PRESET_VENTURAS_BLVD_ELEGY,
+            item_hash: 0x6E01_1784,
+            mod_count: 187,
+            is_non_default: true,
+        }
+    }
+}
+
+/// Deduplicates and ranks `'90 Annis Elegy` presets so the verified **Venturas BLVD Elegy**
+/// (`0xCBDEC502`) is always pinned at index `0`, followed by remaining custom presets sorted
+/// by highest `mod_count`, then stock presets.
 pub fn rank_elegy_presets(presets: &mut Vec<VehiclePresetEntry>) {
     presets.sort_by(|a, b| {
-        b.is_non_default
-            .cmp(&a.is_non_default)
+        let a_venturas = a.preset_hash == PRESET_VENTURAS_BLVD_ELEGY;
+        let b_venturas = b.preset_hash == PRESET_VENTURAS_BLVD_ELEGY;
+        b_venturas
+            .cmp(&a_venturas)
+            .then_with(|| b.is_non_default.cmp(&a.is_non_default))
             .then_with(|| b.mod_count.cmp(&a.mod_count))
             .then_with(|| a.preset_hash.cmp(&b.preset_hash))
     });
@@ -277,13 +339,21 @@ pub fn rank_elegy_presets(presets: &mut Vec<VehiclePresetEntry>) {
     }
 }
 
+/// Returns `true` if `ecs_entity_id` has the valid vehicle ECS pool tag (`0x40000`) checked
+/// at `0x144E68152..0x144E68157`.
+#[inline]
+pub const fn is_valid_vehicle_ecs_id(ecs_entity_id: u32) -> bool {
+    (ecs_entity_id & ECS_POOL_MASK) == ECS_POOL_VEHICLE_TAG
+}
+
 // ---------------------------------------------------------------------------
 // Pure verification & state-transition helpers (unit-tested on host)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrologueMatch {
-    /// All bytes match GTA VI `1.0.2.1` verbatim.
+    /// All bytes match GTA VI `1.0.2.1` verbatim (or with standard VODKA/LARP in-place
+    /// `gs:[0x58]` -> `CALL rel32 + NOP` TLS rewrite).
     Exact,
     /// Leading x64 detour (`E9`, `FF 25`, `48 FF 25`, `48 B8 .. FF E0`, `49 BB .. 41 FF E3`,
     /// `49 BA .. 41 FF E2`, `68 .. C3`, `50 48 B8 ..`, or `EB`) + optional `0xCC`/`0x90`
@@ -294,11 +364,60 @@ pub enum PrologueMatch {
 }
 
 impl PrologueMatch {
-    #[allow(dead_code)]
     #[inline]
     pub const fn is_ok(self) -> bool {
         !matches!(self, Self::Mismatch)
     }
+}
+
+/// Returns `true` if a 9-byte `live` slice is a valid runtime TLS rewrite of Xbox Scarlett's
+/// 9-byte `mov rax, qword ptr gs:[0x58]` (`65 48 8B 04 25 58 00 00 00`):
+/// - `E8 <rel32> 0F 1F 40 00` (VODKA / LARP: `call rel32; nop dword ptr [rax]`)
+/// - `E8 <rel32> 90 90 90 90` (`call rel32; 4x nop`)
+/// - `E8 <rel32> 66 90 66 90` (`call rel32; 2x nop2`)
+/// - `E8 <rel32> 66 0F 1F 00` (`call rel32; nop4`)
+/// - `FF 15 <disp32> 90 90 90` (`call [rip+disp32]; 3x nop`)
+/// - `FF 15 <disp32> 0F 1F 00` (`call [rip+disp32]; nop3`)
+fn is_valid_tls_rewrite(live9: &[u8]) -> bool {
+    if live9.len() != 9 {
+        return false;
+    }
+    if live9[0] == 0xE8 {
+        let pad = &live9[5..9];
+        return pad == [0x0F, 0x1F, 0x40, 0x00]
+            || pad == [0x90, 0x90, 0x90, 0x90]
+            || pad == [0x66, 0x90, 0x66, 0x90]
+            || pad == [0x66, 0x0F, 0x1F, 0x00];
+    }
+    if live9[0] == 0xFF && live9[1] == 0x15 {
+        let pad = &live9[6..9];
+        return pad == [0x90, 0x90, 0x90] || pad == [0x0F, 0x1F, 0x00];
+    }
+    false
+}
+
+/// Compares `live[start..]` against `expected[start..]`, treating any 9-byte `XBOX_GS_TLS_LOAD`
+/// (`65 48 8B 04 25 58 00 00 00`) in `expected` as equivalent to a valid VODKA/LARP in-place
+/// `CALL rel32 + NOP` TLS rewrite in `live`.
+fn slice_matches_with_tls_rewrites(live: &[u8], expected: &[u8], start: usize) -> bool {
+    if live.len() != expected.len() || start > expected.len() {
+        return false;
+    }
+    let mut i = start;
+    while i < expected.len() {
+        if i + 9 <= expected.len() && expected[i..i + 9] == XBOX_GS_TLS_LOAD {
+            if live[i..i + 9] == XBOX_GS_TLS_LOAD || is_valid_tls_rewrite(&live[i..i + 9]) {
+                i += 9;
+                continue;
+            }
+            return false;
+        }
+        if live[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Skips `0xCC` (`INT3`), `0x90` (`NOP`), and `66 90` (2-byte NOP) instruction-alignment
@@ -319,8 +438,7 @@ fn skip_hook_padding(live: &[u8], start: usize, max_end: usize) -> usize {
 }
 
 /// Returns candidate byte lengths for standard x64 inline detours at byte 0.
-/// Ordered so both compact (`FF 25 disp32` = 6B) and inline-absolute (`FF 25 00 00 00 00 <abs64>`
-/// = 14B) forms are tested.
+/// Ordered tightest-first so 6B `FF 25` is checked before 14B `FF 25 + abs64`.
 fn detect_detour_candidates(live: &[u8]) -> ([usize; 2], usize) {
     let mut out = [0usize; 2];
     let mut n = 0usize;
@@ -411,16 +529,18 @@ fn detect_detour_candidates(live: &[u8]) -> ([usize; 2], usize) {
     (out, n)
 }
 
-/// Verifies `live` bytes against `expected`, tolerating common x64 inline detours plus
-/// `0xCC`/`0x90` instruction-alignment padding (e.g. LMB 0.9.1 / MinHook / SafetyHook /
-/// third-party mods hooking `sysCritSec::Lock` at `RVA 0x0000_4B40`) as long as the unhooked
-/// tail bytes match GTA VI `1.0.2.1` verbatim.
+/// Verifies `live` bytes against `expected`, handling:
+/// 1. Verbatim `1.0.2.1` bytes,
+/// 2. VODKA/LARP in-place 9-byte `gs:[0x58]` -> `CALL rel32 + NOP` TLS rewrites,
+/// 3. Leading x64 inline detours (`E9`, `FF 25`, `48 B8`, `49 BB`, etc.) + `0xCC`/`0x90`
+///    instruction-alignment padding (e.g. LMB 0.9.1 / MinHook / SafetyHook),
+/// while strictly verifying the intact trailing bytes of GTA VI `1.0.2.1`.
 pub fn match_prologue_hook_tolerant(live: &[u8], expected: &[u8]) -> PrologueMatch {
     if live.len() < expected.len() || expected.is_empty() {
         return PrologueMatch::Mismatch;
     }
     let live = &live[..expected.len()];
-    if live == expected {
+    if slice_matches_with_tls_rewrites(live, expected, 0) {
         return PrologueMatch::Exact;
     }
 
@@ -432,15 +552,15 @@ pub fn match_prologue_hook_tolerant(live: &[u8], expected: &[u8]) -> PrologueMat
         if skip >= expected.len() {
             continue;
         }
-        // Check both exact end of detour and after any 0xCC / 0x90 alignment padding.
         let padded = skip_hook_padding(live, skip, max_pad);
-        if expected.len().saturating_sub(padded) >= min_tail && live[padded..] == expected[padded..]
+        if expected.len().saturating_sub(padded) >= min_tail
+            && slice_matches_with_tls_rewrites(live, expected, padded)
         {
             return PrologueMatch::Hooked(padded);
         }
         if padded != skip
             && expected.len().saturating_sub(skip) >= min_tail
-            && live[skip..] == expected[skip..]
+            && slice_matches_with_tls_rewrites(live, expected, skip)
         {
             return PrologueMatch::Hooked(skip);
         }
@@ -448,7 +568,7 @@ pub fn match_prologue_hook_tolerant(live: &[u8], expected: &[u8]) -> PrologueMat
 
     // For long prologues (48B, e.g. `sysCritSec::Lock`), also tolerate any non-standard
     // detour/trampoline in the first <= 24 bytes if `live[0]` is a valid detour/stub prefix
-    // and at least 24 trailing bytes match `1.0.2.1` verbatim.
+    // and at least 24 trailing bytes match `1.0.2.1` (with TLS rewrites allowed).
     if expected.len() >= 48
         && matches!(
             live[0],
@@ -456,7 +576,7 @@ pub fn match_prologue_hook_tolerant(live: &[u8], expected: &[u8]) -> PrologueMat
         )
     {
         for k in 5..=24 {
-            if live[k..] == expected[k..] {
+            if slice_matches_with_tls_rewrites(live, expected, k) {
                 return PrologueMatch::Hooked(k);
             }
         }
@@ -545,8 +665,199 @@ pub const fn sub_status_label(code: u8) -> &'static str {
 
 /// Formats a compact label for a discovered `'90 Annis Elegy` preset.
 pub fn format_preset_short(entry: &VehiclePresetEntry) -> String {
+    if entry.preset_hash == PRESET_VENTURAS_BLVD_ELEGY {
+        return format!("Venturas BLVD (0x{:08X})", entry.preset_hash);
+    }
     let kind = if entry.is_non_default { "Custom" } else { "Stock" };
     format!("0x{:08X} ({}m, {kind})", entry.preset_hash, entry.mod_count)
+}
+
+// ---------------------------------------------------------------------------
+// Async full-ECS vehicle creation (`VehicleCreate_AsyncRequest`, RVA 0x7920B0)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(test))]
+#[repr(C, align(32))]
+struct RawVehicleParams([u8; vp::SIZE]);
+
+#[cfg(not(test))]
+impl RawVehicleParams {
+    fn addr(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
+    unsafe fn cleanup(&mut self) {
+        let p = self.addr();
+        let sub_dtor: extern "C" fn(usize) =
+            core::mem::transmute(game_addr(layout::VEH_PARAMS_SUB_DTOR.rva));
+        let release: extern "C" fn(usize) =
+            core::mem::transmute(game_addr(layout::VEH_PARAMS_RELEASE.rva));
+        let free: extern "C" fn(usize) =
+            core::mem::transmute(game_addr(layout::GAME_FREE.rva));
+
+        let q = p + vp::SUB_OBJECT;
+        engine::wr::<u64>(q + vp::SUB_OBJECT_TAG, vp::SUB_OBJECT_TAG_VALUE);
+        sub_dtor(q);
+        engine::wr::<u64>(p + vp::BUFFER_A_TAG, vp::BUFFER_A_TAG_VALUE);
+        engine::wr::<u32>(p + vp::BUFFER_A_LEN, 0);
+        let a = engine::rd::<usize>(p + vp::BUFFER_A);
+        if a != 0 {
+            free(a);
+        }
+        engine::wr::<u32>(p + vp::BUFFER_A_CAP, 0);
+        engine::wr::<u64>(p + vp::BUFFER_A, 0);
+        release(engine::rd::<usize>(p + vp::RESOURCE));
+        engine::wr::<u32>(p + vp::BUFFER_B_LEN, 0);
+        let b = engine::rd::<usize>(p + vp::BUFFER_B);
+        if b != 0 {
+            free(b);
+        }
+    }
+}
+
+#[cfg(not(test))]
+static VEH_REQUESTS: [(AtomicU32, AtomicUsize); 8] =
+    [const { (AtomicU32::new(0), AtomicUsize::new(0)) }; 8];
+
+#[cfg(not(test))]
+extern "C" fn on_vehicle_request_created(_storage: usize, id: u32, veh: usize) {
+    for (k, v) in &VEH_REQUESTS {
+        if k.load(Ordering::Acquire) == id.wrapping_add(1) {
+            v.store(if veh == 0 { usize::MAX } else { veh }, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Submits an official RAGE9 async `VehicleCreate_AsyncRequest` (`RVA 0x0079_20B0`) for a loaded
+/// vehicle model. Unlike bare `g.spawn_vehicle`, this builds a complete `CVehicle` with ECS
+/// customization component `0x1E` and working lights/parts so `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH`
+/// applies cleanly without crashing.
+#[cfg(not(test))]
+pub fn request_full_vehicle(model_hash: u64, at: Vec3, heading: f32) -> Option<u32> {
+    let (res, live, read_n) =
+        verify_site(RVA_VEHICLE_CREATE_REQUEST, &PROLOGUE_VEHICLE_CREATE_REQUEST);
+    if !res.is_ok() {
+        let dump_n = read_n.min(32);
+        viper::log!(
+            "offline_gtaplus: VehicleCreate_AsyncRequest (RVA 0x{RVA_VEHICLE_CREATE_REQUEST:X}) mismatch; live[0..{dump_n}]=[{}]",
+            format_hex_bytes(&live[..dump_n])
+        );
+        return None;
+    }
+
+    let info = engine::lookup_model(model_hash)?;
+    if !engine::model_loaded(info.id) {
+        return None;
+    }
+    let slot = VEH_REQUESTS
+        .iter()
+        .find(|(k, _)| k.load(Ordering::Acquire) == 0)?;
+
+    #[repr(C, align(32))]
+    struct Functor([usize; 4]);
+
+    let mut params = Box::new(RawVehicleParams([0u8; vp::SIZE]));
+    let p = params.addr();
+
+    // SAFETY: Verified 1.0.2.1 `VehicleCreate_AsyncRequest` & `vehicle_params` layout.
+    let id = unsafe {
+        let ctor: extern "C" fn(usize) =
+            core::mem::transmute(game_addr(layout::VEH_PARAMS_CTOR.rva));
+        ctor(p);
+
+        let [r, f, u] = math::basis(heading);
+        for &(off, v) in vp::DEFAULTS {
+            match v {
+                vp::Value::U8(x) => engine::wr(p + off, x),
+                vp::Value::U16(x) => engine::wr(p + off, x),
+                vp::Value::U32(x) => engine::wr(p + off, x),
+                vp::Value::F32(x) => engine::wr(p + off, x),
+            }
+        }
+        engine::wr::<u32>(p + vp::MODEL_ID, info.id);
+        engine::wr::<u64>(p + vp::KIND, vp::KIND_VALUE);
+        engine::wr::<u16>(p + vp::ENTITY_TYPE, vp::ENTITY_TYPE_VALUE);
+        for (i, row) in [r, f, u, at].into_iter().enumerate() {
+            engine::wr::<[f32; 4]>(p + vp::MATRIX + 16 * i, [row.x, row.y, row.z, 0.0]);
+        }
+        let counter_addr = game_addr(layout::VEHICLE_COUNTER);
+        let c = engine::rd::<u32>(counter_addr).wrapping_add(1);
+        engine::wr::<u32>(counter_addr, c);
+        engine::wr::<u32>(p + vp::COUNTER, c);
+
+        let nul = game_addr(RVA_NULLSUB);
+        let cb: extern "C" fn(usize, u32, usize) = on_vehicle_request_created;
+        let created = Functor([1, cb as usize, nul, nul]);
+        let other = Functor([0, nul, nul, nul]);
+        let extra = Functor([0; 4]);
+        let req_fn: extern "C" fn(*const Functor, *const Functor, usize, *const Functor) -> i32 =
+            core::mem::transmute(game_addr(RVA_VEHICLE_CREATE_REQUEST));
+        let id = req_fn(&created, &other, p, &extra);
+        params.cleanup();
+        id
+    };
+
+    if id == -1 {
+        return None;
+    }
+    slot.1.store(0, Ordering::Release);
+    slot.0.store((id as u32).wrapping_add(1), Ordering::Release);
+    Some(id as u32)
+}
+
+/// Polls an in-flight [`request_full_vehicle`] request:
+/// - `Some(None)` while still building,
+/// - `Some(Some(veh_ptr))` once built (and releases the tracking slot),
+/// - `None` if refused or unknown.
+#[cfg(not(test))]
+pub fn poll_full_vehicle(id: u32) -> Option<Option<usize>> {
+    let (k, v) = VEH_REQUESTS
+        .iter()
+        .find(|(k, _)| k.load(Ordering::Acquire) == id.wrapping_add(1))?;
+    match v.load(Ordering::Acquire) {
+        0 => Some(None),
+        veh => {
+            k.store(0, Ordering::Release);
+            (veh != usize::MAX).then_some(Some(veh))
+        }
+    }
+}
+
+#[cfg(not(test))]
+pub fn forget_full_vehicle(id: u32) {
+    for (k, _) in &VEH_REQUESTS {
+        if k.load(Ordering::Acquire) == id.wrapping_add(1) {
+            k.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Pre-flight guard for `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH`: verifies that `veh_ptr`
+/// has a non-null ECS customization component `0x1E` (`RVA 0x04E6_8150`), making the NULL
+/// dereference crash at `RVA 0x3815DCB` impossible.
+#[cfg(not(test))]
+pub fn vehicle_has_mod_component(veh_ptr: usize) -> bool {
+    if !plausible(veh_ptr) {
+        return false;
+    }
+    let (res, _, _) = verify_site(RVA_ECS_GET_MOD_COMP, &PROLOGUE_ECS_GET_MOD_COMP);
+    if !res.is_ok() {
+        return false;
+    }
+    // SAFETY: Guarded read of `CVehicle + 0x9C` + verified pure ECS table lookup `0x144E68150`.
+    unsafe {
+        let Some(ecs_id) = try_rd::<u32>(veh_ptr + VEHICLE_OFF_ECS_ID) else {
+            return false;
+        };
+        if !is_valid_vehicle_ecs_id(ecs_id) {
+            return false;
+        }
+        let get_comp: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(RVA_ECS_GET_MOD_COMP));
+        plausible(get_comp(ecs_id))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -677,7 +988,7 @@ pub fn apply_membership(cache: &mut BuildCheck, active: bool, force: bool) -> Ap
     let state: u32 = MEMBERSHIP_STATE_READY;
 
     // SAFETY:
-    // - All 5 prologues were verified (hook-tolerant) for GTA VI 1.0.2.1 above.
+    // - All 5 prologues were verified (hook-tolerant + TLS-rewrite-aware) for GTA VI 1.0.2.1.
     // - `g_MembershipTable` init flag is 1 and `g_EntitlementMgr` is a plausible live pointer.
     // - `mutex_addr` is the exact recursive critical section held by `0x143DBA940` around
     //   `SetMembershipInfo` (`0x143DBB130`).
@@ -698,7 +1009,7 @@ pub fn apply_membership(cache: &mut BuildCheck, active: bool, force: bool) -> Ap
 
 /// Enumerates all live `CVehiclePreset` entries registered for `'90 Annis Elegy`
 /// (`MODEL_ELEGY_HASH`) from GTA VI `1.0.2.1`'s `g_VehPresetMgr` (`RVA 0x0A92_2F18`),
-/// returning them ranked with the Standout Venturas BLVD Elegy preset first.
+/// returning them ranked with the verified Venturas BLVD Elegy (`0xCBDEC502`) pinned first.
 #[cfg(not(test))]
 pub fn discover_elegy_presets() -> Vec<VehiclePresetEntry> {
     let mut out = Vec::new();
@@ -875,6 +1186,55 @@ mod tests {
     }
 
     #[test]
+    fn critsec_lock_accepts_bobinson_vodka_larp_tls_rewrite() {
+        // Exact 32-byte capture from bobinson's VODKA/LARP log (`offline_gtaplus_beta2`),
+        // followed by the stock 1.0.2.1 tail bytes 32..48.
+        let mut vodka_live = PROLOGUE_CRITSEC_LOCK;
+        vodka_live[..32].copy_from_slice(&[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69,
+            0x1C, 0x48, 0x8B, 0x19, 0xE8, 0xA9, 0xB4, 0xFE, 0xFF, 0x0F, 0x1F, 0x40, 0x00, 0x48,
+            0x89, 0xCE, 0x48, 0x8B,
+        ]);
+        assert_eq!(
+            match_prologue_hook_tolerant(&vodka_live, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Exact
+        );
+
+        // VODKA/LARP TLS rewrite PLUS an LMB/MinHook E9 detour + 0xCC padding at byte 0!
+        let mut vodka_plus_lmb = vodka_live;
+        vodka_plus_lmb[0..5].copy_from_slice(&[0xE9, 0x11, 0x22, 0x33, 0x44]);
+        vodka_plus_lmb[5..12].fill(0xCC);
+        assert_eq!(
+            match_prologue_hook_tolerant(&vodka_plus_lmb, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Hooked(12)
+        );
+
+        // Alternate TLS rewrite using 4x 0x90 NOPs after `E8 rel32`
+        let mut tls_nop4 = PROLOGUE_CRITSEC_LOCK;
+        tls_nop4[18..27].copy_from_slice(&[0xE8, 0x01, 0x02, 0x03, 0x04, 0x90, 0x90, 0x90, 0x90]);
+        assert_eq!(
+            match_prologue_hook_tolerant(&tls_nop4, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Exact
+        );
+
+        // Corrupting the 4-byte NOP trailer inside the TLS window must still fail
+        let mut bad_tls = vodka_live;
+        bad_tls[23] = 0xCC;
+        assert_eq!(
+            match_prologue_hook_tolerant(&bad_tls, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Mismatch
+        );
+
+        // Corrupting bytes outside the TLS window (different game build) must still fail
+        let mut wrong_build = vodka_live;
+        wrong_build[40] ^= 0xFF;
+        assert_eq!(
+            match_prologue_hook_tolerant(&wrong_build, &PROLOGUE_CRITSEC_LOCK),
+            PrologueMatch::Mismatch
+        );
+    }
+
+    #[test]
     fn prologue_matching_exact_and_hook_tolerant_with_padding() {
         // Exact match
         let exact = match_prologue_hook_tolerant(&PROLOGUE_CRITSEC_LOCK, &PROLOGUE_CRITSEC_LOCK);
@@ -915,7 +1275,7 @@ mod tests {
             PrologueMatch::Hooked(8)
         );
 
-        // FF 25 00 00 00 00 <8-byte addr> (14B) + 1 byte 0x90 padding at byte 14 (splits `8B 69 1C`!)
+        // FF 25 00 00 00 00 <8-byte addr> (14B) + 1 byte 0x90 padding at byte 14
         let mut ff25_abs_pad = PROLOGUE_CRITSEC_LOCK;
         ff25_abs_pad[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
         ff25_abs_pad[6..14].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
@@ -949,7 +1309,7 @@ mod tests {
 
         // Exotic 18-byte detour on 48B CritSecLock with 30 intact trailing bytes
         let mut exotic = PROLOGUE_CRITSEC_LOCK;
-        exotic[0] = 0x50; // push rax ...
+        exotic[0] = 0x50;
         for b in &mut exotic[1..18] {
             *b = 0xAA;
         }
@@ -990,41 +1350,51 @@ mod tests {
     }
 
     #[test]
-    fn elegy_preset_ranking_prefers_standout_non_default_high_mod() {
+    fn elegy_preset_ranking_pins_venturas_blvd_first() {
         let mut list = vec![
             VehiclePresetEntry {
-                preset_hash: 0x1111_1111,
-                item_hash: 0xF856_EFDB,
-                mod_count: 6,
-                is_non_default: false, // Stock default
-            },
-            VehiclePresetEntry {
-                preset_hash: 0x2222_2222,
-                item_hash: 0xF856_EFDB,
-                mod_count: 10,
+                preset_hash: 0x53AA_EDF4,
+                item_hash: 0x6E01_1784,
+                mod_count: 194,
                 is_non_default: true,
             },
             VehiclePresetEntry {
-                preset_hash: 0x3333_3333,
-                item_hash: 0xF856_EFDB,
-                mod_count: 26,
-                is_non_default: true, // Standout widebody Venturas BLVD Elegy
+                preset_hash: 0x1111_1111,
+                item_hash: 0x6E01_1784,
+                mod_count: 6,
+                is_non_default: false,
             },
             VehiclePresetEntry {
-                preset_hash: 0x3333_3333,
-                item_hash: 0xF856_EFDB,
-                mod_count: 26,
+                preset_hash: PRESET_VENTURAS_BLVD_ELEGY,
+                item_hash: 0x6E01_1784,
+                mod_count: 187,
+                is_non_default: true,
+            },
+            VehiclePresetEntry {
+                preset_hash: PRESET_VENTURAS_BLVD_ELEGY,
+                item_hash: 0x6E01_1784,
+                mod_count: 187,
                 is_non_default: true, // Duplicate
             },
         ];
 
         rank_elegy_presets(&mut list);
         assert_eq!(list.len(), 3);
-        assert_eq!(list[0].preset_hash, 0x3333_3333);
-        assert_eq!(list[1].preset_hash, 0x2222_2222);
+        assert_eq!(list[0].preset_hash, PRESET_VENTURAS_BLVD_ELEGY);
+        assert_eq!(list[1].preset_hash, 0x53AA_EDF4);
         assert_eq!(list[2].preset_hash, 0x1111_1111);
-        assert_eq!(format_preset_short(&list[0]), "0x33333333 (26m, Custom)");
+        assert_eq!(format_preset_short(&list[0]), "Venturas BLVD (0xCBDEC502)");
+        assert_eq!(format_preset_short(&list[1]), "0x53AAEDF4 (194m, Custom)");
         assert_eq!(format_preset_short(&list[2]), "0x11111111 (6m, Stock)");
+    }
+
+    #[test]
+    fn ecs_entity_id_validation_matches_engine() {
+        assert!(is_valid_vehicle_ecs_id(0x0004_0B46));
+        assert!(is_valid_vehicle_ecs_id(0x1204_0001));
+        assert!(!is_valid_vehicle_ecs_id(0x0000_0B46));
+        assert!(!is_valid_vehicle_ecs_id(0x0008_0B46));
+        assert!(!is_valid_vehicle_ecs_id(0));
     }
 
     #[test]

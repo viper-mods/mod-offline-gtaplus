@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.0-beta.3
+
+- **Fixed `CritSecLock (RVA 0x4B40)` mismatch on VODKA / LARP**: VODKA/LARP's TLS rewriter replaces the 9-byte Xbox `mov rax, gs:[0x58]` (`65 48 8B 04 25 58 00 00 00`) at bytes `18..27` in-place with `call rel32; nop dword ptr [rax]` (`E8 ?? ?? ?? ?? 0F 1F 40 00`). Prologue verification now recognizes this in-place TLS rewrite while still verifying all 39 surrounding opcode bytes and tolerating leading inline detours + `0xCC`/`0x90` padding.
+- **Fixed crash at `RVA 0x3815DCB` (`read 0x2e4`, `rax=0`) when spawning the Venturas BLVD Elegy**: `Game::spawn_vehicle` builds a bare `CVehicle` without ECS customization component `0x1E`, causing `CVehiclePresetManager::ApplyPreset` to dereference NULL. Spawning now uses RAGE9's official async `VehicleCreate_AsyncRequest` (`RVA 0x007920B0`), which attaches full ECS components/parts/lights, plus a strict pre-flight `ECS component 0x1E` check (`RVA 0x04E68150`) before every `VEHICLE::_APPLY_VEHICLE_PRESET_BY_HASH` call.
+- **Pinned exact Venturas BLVD Elegy preset hash (`0xCBDEC502`)** as default index `0` (verified from Caledonia Boulevard Garage script data at `(-673.17, 1382.73, 2.37)` and live `CVehiclePresetManager` discovery), while keeping all other discovered `'90 Annis Elegy` presets cyclable in the menu.
+
 ## v0.1.0-beta.2
 
 - Fixed false `prologue mismatch at CritSecLock (RVA 0x4B40)` when LMB 0.9.1 or third-party mods install an inline detour (`E9`, `FF 25`, `48 B8`, etc.) followed by `0xCC`/`0x90` alignment padding: extended `CritSecLock` verification to 48 bytes, added `0xCC`/`0x90` padding skipping across all common x64 detour encodings, and logged actual live bytes on any mismatch.
